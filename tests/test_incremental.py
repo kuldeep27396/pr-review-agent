@@ -332,6 +332,69 @@ class IncrementalFindingsTests(unittest.IsolatedAsyncioTestCase):
         stored = await finding_store.list_findings(scope)
         self.assertEqual(stored[0].status, "needs_verification")
 
+    async def test_h6_prior_finding_checks_capped_per_run(self):
+        from pydantic_ai.messages import ModelResponse, ToolCallPart
+        from pydantic_ai.models.function import FunctionModel
+
+        from pr_review_agent.findings import Reconciliation, StoredFinding
+
+        settings = _settings(review_engine="pydantic_ai", enable_incremental_reviews=False)
+        scope = Scope(installation_id=1, repository_id="owner/repo", pr_number=7)
+        finding_store = InMemoryFindingStore()
+        await finding_store.save_reconciliation(
+            scope,
+            Reconciliation(findings=[
+                StoredFinding(
+                    finding_id=f"prior-{i}", installation_id=1, repository_id="owner/repo", pr_number=7,
+                    fingerprint=make_fingerprint("bug", "x", f"issue {i}", ["a.py"]),
+                    category="bug", severity="high", canonical_symbol="x", root_cause=f"issue {i}",
+                    primary_path="a.py", display_line=1, status="needs_verification", verified=True,
+                    first_seen_sha="A", last_seen_sha="A",
+                )
+                for i in range(6)
+            ]),
+        )
+        prior_calls = 0
+
+        def fake_pai(messages, info):
+            nonlocal prior_calls
+            tool_name = info.output_tools[0].name if getattr(info, "output_tools", None) else "final_result"
+            if "prior review finding" in str(messages).lower():
+                prior_calls += 1
+                return ModelResponse(parts=[ToolCallPart(tool_name=tool_name, args={
+                    "status": "unknown", "reason": "cannot tell", "start_line": 1, "end_line": 1, "quote": "",
+                })])
+            return ModelResponse(parts=[ToolCallPart(tool_name=tool_name, args={
+                "summary": "Checked.", "candidates": [], "limitations": [], "refused": False,
+            })])
+
+        gh = AsyncMock()
+        gh.get_installation_token.return_value = "tok"
+        gh.get_repo_config_text.return_value = None
+        gh.list_reviews.return_value = []
+        gh.post_review.return_value = 3
+        gh.get_pull_request.return_value = PullRequestContext(number=7, title="PR", html_url="https://x", base_sha="base-1", head_sha="C", head_ref="feat")
+        snap = Snapshot(scope=scope, base_sha="base-1", merge_base_sha="base-1", head_sha="C")
+        change = GitHubChangedFile(filename="a.py", status="modified", additions=1, deletions=1, changes=2, patch="@@ -1 +1 @@\n-x = -1\n+x = max(0, x)\n")
+        gh.get_review_manifest.return_value = (
+            build_manifest(snap, [change], settings),
+            [ChangedFile(path="a.py", status="modified", additions=1, deletions=1, patch=change.patch, content="x = max(0, x)\n")],
+        )
+        graph = build_pr_review_graph(settings, gh, AsyncMock(), logging.getLogger("h6"), finding_store=finding_store, pydantic_ai_model=FunctionModel(fake_pai))
+        await graph.ainvoke(initial_state_from_payload(_payload("C"), "h6-run"))
+        self.assertEqual(prior_calls, 5)
+        stored = await finding_store.list_findings(scope)
+        self.assertEqual(len(stored), 6)
+        self.assertTrue(all(f.status == "needs_verification" for f in stored))
+
+    def test_h7_prior_check_order_rotates_with_head(self):
+        from pr_review_agent.pr_review_graph import _prior_check_order
+
+        ids = [f"f{i}" for i in range(6)]
+        firsts = {_prior_check_order(ids, seed)[0] for seed in ("A", "B", "C", "D", "E", "F")}
+        self.assertGreater(len(firsts), 1)
+        self.assertEqual(_prior_check_order(ids, "A"), _prior_check_order(ids, "A"))
+
 
 if __name__ == "__main__":
     unittest.main()

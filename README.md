@@ -16,6 +16,23 @@
   <a href="https://kuldeep-pal.in">Built by Kuldeep Pal</a>
 </p>
 
+<p align="center">
+  <img src="https://img.shields.io/badge/Python-3.11+-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+" />
+  <img src="https://img.shields.io/badge/FastAPI-009688?style=flat-square&logo=fastapi&logoColor=white" alt="FastAPI" />
+  <img src="https://img.shields.io/badge/LangGraph-Orchestration-1C3C3C?style=flat-square" alt="LangGraph" />
+  <img src="https://img.shields.io/badge/Pydantic_AI-Engine-E92063?style=flat-square&logo=pydantic&logoColor=white" alt="Pydantic AI" />
+  <img src="https://img.shields.io/badge/Groq-openai%2Fgpt--oss--120b-F55036?style=flat-square" alt="Groq" />
+  <img src="https://img.shields.io/badge/OpenAI-Fallback-412991?style=flat-square&logo=openai&logoColor=white" alt="OpenAI" />
+  <img src="https://img.shields.io/badge/PostgreSQL-Queue_%26_Checkpoints-4169E1?style=flat-square&logo=postgresql&logoColor=white" alt="PostgreSQL" />
+  <img src="https://img.shields.io/badge/Vercel-Hosted-000000?style=flat-square&logo=vercel&logoColor=white" alt="Vercel" />
+  <img src="https://img.shields.io/badge/GitHub_App-StaffReview-181717?style=flat-square&logo=github&logoColor=white" alt="GitHub App" />
+  <img src="https://img.shields.io/badge/License-MIT-059669?style=flat-square" alt="MIT License" />
+</p>
+
+<p align="center">
+  <img src="pr_review_agent/static/assets/hero-studio.jpg" alt="StaffReview diff-aware AI pull request analysis illustration" width="760" />
+</p>
+
 ---
 
 StaffReview catches security flaws, logic bugs, and cross-file regressions directly on the lines you changed — with deterministic policy gates that never auto-approve failed, capped, or incomplete reviews. Install the hosted GitHub App in two minutes, or fork and self-host on your own keys and database.
@@ -49,19 +66,98 @@ Measured from `kuldeep27396/pr-review-agent`:
 - **Coverage**: `31` reviewable file extensions (`DEFAULT_REVIEWABLE_EXTENSIONS` in `pr_review_agent/config.py`).
 - **History**: `34` PRs, `82` commits on `main`, `14` automated StaffReview reviews recorded across repo PRs, and `5` additive SQL migrations (`migrations/001–005.sql`).
 
-## Architecture
+## Architecture (HLD)
+
+<p align="center">
+  <img src="pr_review_agent/static/assets/architecture-hld.jpg" alt="StaffReview High-Level Architecture Diagram: GitHub App Webhook, FastAPI /webhook, Inline vs PostgreSQL + Worker Durable Queue, LangGraph & Pydantic AI engines with Groq/OpenAI, Policy Gate, and Idempotent Publisher" width="100%" />
+</p>
+
+### Mermaid Component Diagram
+
+```mermaid
+flowchart LR
+  GH["GitHub App\n(PR & Comment Webhooks)"] -->|"HMAC-SHA256"| API["FastAPI\nPOST /webhook"]
+  API --> DEDUPE["Dedupe + Pin\nbase SHA / head SHA\nBase-Branch TOML"]
+
+  DEDUPE -->|"No DATABASE_URL\n(Inline — Vercel)"| ENGINE
+  DEDUPE -.->|"DATABASE_URL set\n(202 Accepted)"| PG[("PostgreSQL Queue\nmigrations 001-005")]
+  PG -.->|"Leased + Heartbeat"| WRK["Worker\npython -m pr_review_agent.worker"]
+  WRK -.-> ENGINE
+
+  subgraph ENGINE["Analysis & Verification"]
+    direction TB
+    LG["LangGraph Engine\n(legacy)"]
+    PA["Pydantic AI Engine\n(pydantic_ai)"]
+    LLM["Groq / OpenAI\n(+ optional fallback)"]
+    LG --> LLM
+    PA --> LLM
+  end
+
+  ENGINE --> GATE["Policy Gate\nNo APPROVE on failures,\ncaps, or unverified highs"]
+  GATE --> PUB["Idempotent Publisher\nop= marker + lookup retry"]
+  PUB --> OUT["GitHub PR Review\nSummary + Inline Comments"]
+```
+
+### End-to-End Request & Recovery Flow
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant GH as GitHub
+  participant API as FastAPI /webhook
+  participant Q as PostgreSQL + Worker
+  participant ENG as Review Engine + LLM
+  participant PUB as Policy Gate & Publisher
+
+  GH->>API: pull_request / issue_comment / review_comment
+  API->>API: Verify HMAC signature & deduplicate delivery
+  alt DATABASE_URL configured (durable mode)
+    API->>Q: Persist job + pinned SHAs (202 Accepted)
+    Q->>ENG: Worker claims lease + heartbeat
+  else Inline mode (current Vercel deploy)
+    API->>ENG: Run review directly
+  end
+  ENG->>GH: Fetch PR files & base-branch .pr_review_agent.toml
+  ENG->>ENG: Diff planner + AST impact + specialist & claim checks
+  ENG->>PUB: Findings + coverage facts + limitations
+  PUB->>PUB: Enforce deterministic verdict gate
+  alt First publish attempt
+    PUB->>GH: POST /pulls/{pr}/reviews (with op= marker)
+  else Ambiguous prior attempt (timeout / crash)
+    PUB->>GH: Lookup existing op= marker before retrying
+  end
+  PUB->>GH: Record publication state (published / skipped)
+```
+
+### Real Production Log Trace (PR #34 Smoke Test)
+
+Sanitized excerpt from live Vercel production logs (`pr-review-agent-4neq`, `2026-12-26`, `~6s` total from PR creation at `08:44:55Z` to posted review at `08:45:01Z`; timestamps converted from IST `+05:30` to UTC):
 
 ```text
-GitHub Webhook (POST /webhook)
-  -> Signature verification + duplicate-delivery suppression
-  -> Inline execution (no DATABASE_URL) OR PostgreSQL queue -> leased worker
-  -> Snapshot pinning (base SHA / head SHA) + trusted base-branch .pr_review_agent.toml
-  -> Diff planner + impact analysis + dual review engine (legacy LangGraph | pydantic_ai)
-  -> Bounded claim verification + prior-finding reconciliation
-  -> Policy gate (advisory | blocking | approval | shadow | off)
-  -> Idempotent Publisher (operation markers + lookup-only ambiguous recovery)
-  -> GitHub PR review summary + added-line inline comments
+08:44:57.609Z [INFO]    Received GitHub event=pull_request delivery=a0586dc4-0108-11f2-9789-efafc0041bfb
+08:44:57.797Z [INFO]    HTTP Request: POST https://api.github.com/app/installations/115367907/access_tokens "HTTP/1.1 201 Created"
+08:44:58.042Z [INFO]    HTTP Request: GET  https://api.github.com/repos/kuldeep27396/pr-review-agent/pulls/34 "HTTP/1.1 200 OK"
+08:44:58.139Z [INFO]    HTTP Request: GET  https://api.github.com/repos/kuldeep27396/pr-review-agent/contents/.pr_review_agent.toml?ref=446ba957... "HTTP/1.1 404 Not Found"
+08:44:58.449Z [INFO]    HTTP Request: GET  https://api.github.com/repos/kuldeep27396/pr-review-agent/pulls/34/reviews?per_page=100&page=1 "HTTP/1.1 200 OK"
+08:44:58.768Z [INFO]    HTTP Request: GET  https://api.github.com/repos/kuldeep27396/pr-review-agent/pulls/34/files?per_page=100&page=1 "HTTP/1.1 200 OK"
+08:44:59.164Z [INFO]    HTTP Request: GET  https://api.github.com/repos/kuldeep27396/pr-review-agent/contents/smoke_demo/order_service.py?ref=e6a65c60... "HTTP/1.1 200 OK"
+08:45:00.202Z [INFO]    HTTP Request: POST https://api.groq.com/openai/v1/chat/completions "HTTP/1.1 200 OK"
+08:45:00.243Z [ERROR]   LLM request failed provider=groq model=llama-3.3-70b-versatile status=404 request_id=req_01marrcmy0ene9ze8y21b8s1av
+08:45:00.243Z [WARNING] LLM provider failed provider=groq model=llama-3.3-70b-versatile fallback=False
+08:45:00.247Z [ERROR]   Falling back to local summary generation
+08:45:02.213Z [INFO]    HTTP Request: POST https://api.github.com/repos/kuldeep27396/pr-review-agent/pulls/34/reviews "HTTP/1.1 200 OK"
+08:45:02.413Z [INFO]    Publication intent finished owner=kuldeep27396 repo=pr-review-agent pr=34 op=dce507ac5b9c25bcd7c401b5 state=published
+08:45:03.620Z [INFO]    Received GitHub event=pull_request_review delivery=a410d898-0108-11f2-8648-b494a5e2ed6d
 ```
+
+> **Note on the trace:** The `404` on `.pr_review_agent.toml` is normal when a repo has no TOML config. The `404` on `llama-3.3-70b-versatile` triggers clean degradation to the local summary when `FALLBACK_LLM_PROVIDER` is unset — see the **Model note** under Self-Hosting.
+
+<details>
+<summary>Pipeline visual artwork (from the live showcase page)</summary>
+<p align="center">
+  <img src="pr_review_agent/static/assets/architecture-flow.jpg" alt="Stylized 4-stage StaffReview pipeline illustration: ingest, durable storage, dual engine analysis, and verified shield" width="840" />
+</p>
+</details>
 
 ### HTTP Endpoints
 
@@ -209,6 +305,10 @@ docker compose up --build
 - **Vercel (`app.py`)**: Currently hosts the live webhook endpoint and the showcase page (`https://staffreview-ai.vercel.app/`). **Do not set `DATABASE_URL` on Vercel alone** — when `DATABASE_URL` is configured, `POST /webhook` enqueues to PostgreSQL and returns `202 Accepted`, which requires a persistent worker (`python -m pr_review_agent.worker`) running on another host (Docker, Render, Railway, or Fly) to process jobs.
 
 ## Data Privacy & Security
+
+<p align="center">
+  <img src="pr_review_agent/static/assets/privacy-vault.jpg" alt="Isolated repository folders protected by a shield, lock, and pause toggle" width="600" />
+</p>
 
 - **Minimal scopes**: Requests only repository permissions required to read diffs and post reviews/replies.
 - **Base-branch config pinning**: `.pr_review_agent.toml` is never loaded from untrusted fork/PR head commits.

@@ -401,7 +401,7 @@ def build_pr_review_graph(
         from pr_review_agent.agents.testing import investigate_tests
         from pr_review_agent.agents.verifier import verify
         from pr_review_agent.harness import ReviewDeps, SharedRunBudget
-        from pr_review_agent.impact import Impact, detect_changed_symbols, plan_context
+        from pr_review_agent.impact import Impact, detect_behavior_change, detect_changed_symbols, plan_context
         from pr_review_agent.planning import (
             build_specialist_graph,
             evaluate_task_completeness,
@@ -425,11 +425,18 @@ def build_pr_review_graph(
         all_changed = []
         all_removed = []
         has_iface = False
+        any_behavior = False
         for f in files:
             changed, removed, iface = detect_changed_symbols(f.path, f.base_content or None, f.content or None)
             all_changed.extend(changed)
             all_removed.extend(removed)
             has_iface = has_iface or iface
+            any_behavior = any_behavior or detect_behavior_change(
+                f.path,
+                f.base_content if f.status != "added" and f.base_content != "" else ("" if f.status == "added" else None),
+                f.content if f.status != "removed" and f.content != "" else ("" if f.status == "removed" else None),
+                f.patch,
+            )
 
         ctx_bundle = plan_context(snapshot, all_changed + all_removed, reader=reader)
         impact = Impact(
@@ -440,6 +447,7 @@ def build_pr_review_graph(
             has_interface_change=has_iface,
             has_return_change=has_iface,
             has_test_changes=ctx_bundle.has_test_changes,
+            has_behavior_change=any_behavior,
         )
         budget_cfg = select_pilot_budget(len(files))
         shared_budget = SharedRunBudget(
@@ -504,7 +512,8 @@ def build_pr_review_graph(
         spec_graph = build_specialist_graph(_run_task)
         out = await spec_graph.ainvoke({"tasks": planned_tasks, "results": []})
         task_results = out["results"]
-        all_required_ok, missing_req, _ = evaluate_task_completeness(planned_tasks, task_results)
+        all_required_ok, missing_req, skipped_optional = evaluate_task_completeness(planned_tasks, task_results)
+        task_by_id = {t.task_id: t for t in planned_tasks}
 
         verified_findings = []
         verifier_failed = False
@@ -526,12 +535,14 @@ def build_pr_review_graph(
         outcomes: list[TaskOutcome] = []
         result_by_path: dict[str, list[Any]] = {}
         for tr in task_results:
-            path = tr.task_id.split(":", 2)[1] if ":" in tr.task_id else tr.task_id
+            planned = task_by_id.get(tr.task_id)
+            path = planned.path if planned is not None else tr.task_id
             result_by_path.setdefault(path, []).append(tr)
 
         for f in files:
             path_results = result_by_path.get(f.path, [])
-            errored = any(r.status == "failed" for r in path_results) or (not path_results)
+            req_results = [r for r in path_results if task_by_id.get(r.task_id) and task_by_id[r.task_id].required]
+            errored = (not req_results) or any(r.status != "completed" for r in req_results)
             if manifest is not None:
                 manifest.mark_file_hunks(f.path, "failed" if errored else "reviewed")
             path_vfs = [vf for vf in pub_plan.summary_actionable if vf.path == f.path]
@@ -591,7 +602,7 @@ def build_pr_review_graph(
         engine_facts = ReviewFacts(
             eligible_count=len(files) + len(effective_manifest.deferred_paths()),
             completed_count=len(completed_ids),
-            failed_count=len(failed_ids) + (0 if all_required_ok else len(missing_req)) + (1 if verifier_failed else 0),
+            failed_count=len(set(missing_req)) + (1 if verifier_failed else 0),
             coverage_override=effective_manifest.coverage_status(),
             has_verified_blocking_finding=bool(pub_plan.summary_blockers),
             has_open_finding=bool(pub_plan.summary_actionable),
@@ -605,6 +616,8 @@ def build_pr_review_graph(
         limitations = []
         if missing_req:
             limitations.append(f"Missing required tasks: {', '.join(missing_req)}")
+        if skipped_optional:
+            limitations.append(f"Optional task(s) skipped: {', '.join(skipped_optional)}")
         if verifier_failed:
             limitations.append("One or more verification checks failed.")
         body = render_concise_review(

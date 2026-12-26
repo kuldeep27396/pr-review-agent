@@ -33,6 +33,29 @@ class Impact(BaseModel):
     has_interface_change: bool = False
     has_return_change: bool = False
     has_test_changes: bool = False
+    has_behavior_change: bool = False
+
+
+def detect_behavior_change(
+    path: str,
+    base_source: str | None,
+    head_source: str | None,
+    patch: str = "",
+) -> bool:
+    """Return False for comment/whitespace-only Python edits; conservatively True otherwise."""
+    if path.endswith(".py") and base_source is not None and head_source is not None:
+        try:
+            base_tree = ast.parse(base_source)
+            head_tree = ast.parse(head_source)
+            return ast.dump(base_tree, include_attributes=False) != ast.dump(head_tree, include_attributes=False)
+        except SyntaxError:
+            pass
+    for line in (patch or "").splitlines():
+        if line.startswith(("+++", "---", "@@")):
+            continue
+        if line.startswith(("+", "-")) and line[1:].strip():
+            return True
+    return False
 
 
 def detect_changed_symbols(

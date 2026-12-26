@@ -126,9 +126,16 @@ def plan(
         )
         estimated_cost += 1
 
-    # 3. Testing specialist triggers for changed behavior or changed tests (optional if tight budget).
+    # 3. Testing specialist triggers for changed behavior, interfaces, callers, or tests.
     has_test_file = any("test" in mf.path.lower() for mf in eligible)
-    trigger_testing = bool(eligible) and (impact.has_test_changes or has_test_file or bool(impact.related_test_paths) or True)
+    trigger_testing = bool(eligible) and (
+        impact.has_behavior_change
+        or impact.has_test_changes
+        or has_test_file
+        or impact.has_interface_change
+        or impact.has_return_change
+        or bool(impact.changed_symbols or impact.removed_symbols or impact.affected_caller_paths)
+    )
     if trigger_testing and estimated_cost < available_for_dispatch:
         target = sorted(eligible, key=lambda f: f.path)[0]
         tasks.append(

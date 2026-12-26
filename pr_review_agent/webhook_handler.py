@@ -224,6 +224,9 @@ class WebhookHandler:
             self.context.logger.error("Durable queue unavailable for delivery=%s", accepted_event.delivery_id)
             return JSONResponse({"status": "error", "reason": "durability unavailable"}, status_code=503)
 
+        if not self.context.durable_queue_enabled and isinstance(self.context.job_store, InMemoryJobStore):
+            await self.context.evict_inline_runs(await self.context.job_store.drain_evicted_run_ids())
+
         if receipt.status == "duplicate":
             return JSONResponse(
                 {
@@ -256,14 +259,18 @@ class WebhookHandler:
 
         if not ok:
             if isinstance(self.context.job_store, InMemoryJobStore):
-                await self.context.job_store.release_failed_inline(
+                evicted = await self.context.job_store.release_failed_inline(
                     accepted_event.installation_id,
                     accepted_event.delivery_id,
                     receipt.run_id,
                 )
+                evicted.update(await self.context.job_store.drain_evicted_run_ids())
+                await self.context.evict_inline_runs(evicted, include_pending=True)
             return JSONResponse({"status": "error", "reason": "processing failed"}, status_code=500)
         if isinstance(self.context.job_store, InMemoryJobStore):
             await self.context.job_store.mark_inline_succeeded(receipt.run_id)
+            evicted = await self.context.job_store.drain_evicted_run_ids()
+            await self.context.evict_inline_runs(evicted)
         return JSONResponse({"status": "processed", "run_id": receipt.run_id})
 
     def _parse_payload(self, model, body: bytes, error_detail: str):

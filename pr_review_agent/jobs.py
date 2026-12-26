@@ -169,12 +169,13 @@ class InMemoryJobStore:
         self._scope_gen: dict[tuple[int, str, int], int] = {}
         self._last_served_installation: dict[int, float] = {}
         self._seq = 0
+        self._pending_evictions: set[str] = set()
         self.fail_next_accept: Exception | None = None
         self.healthy: bool = True
 
-    def _prune_locked(self) -> None:
+    def _prune_locked(self) -> set[str]:
         if len(self._runs) <= self._max_retained_records:
-            return
+            return set()
         terminal = [
             (r.updated_at, r.run_id)
             for r in self._runs.values()
@@ -194,11 +195,20 @@ class InMemoryJobStore:
             stale_deliveries = [dk for dk, rcpt in self._deliveries.items() if rcpt.run_id in removed_ids]
             for dk in stale_deliveries:
                 self._deliveries.pop(dk, None)
+            self._pending_evictions.update(removed_ids)
+        return removed_ids
+
+    async def drain_evicted_run_ids(self) -> set[str]:
+        async with self._lock:
+            # Never evict a run ID that has been re-accepted/reactivated in the meantime.
+            evictable = {rid for rid in self._pending_evictions if rid not in self._runs}
+            self._pending_evictions.clear()
+            return evictable
 
     def _now(self) -> datetime:
         return datetime.now(timezone.utc)
 
-    async def release_failed_inline(self, installation_id: int, delivery_id: str, run_id: str) -> None:
+    async def release_failed_inline(self, installation_id: int, delivery_id: str, run_id: str) -> set[str]:
         """Release a failed inline execution so redeliveries or retries can execute again."""
         async with self._lock:
             rec = self._runs.pop(run_id, None)
@@ -210,15 +220,16 @@ class InMemoryJobStore:
             for dk in stale_deliveries:
                 self._deliveries.pop(dk, None)
             self._deliveries.pop((installation_id, delivery_id), None)
+            return {run_id}
 
-    async def mark_inline_succeeded(self, run_id: str) -> None:
+    async def mark_inline_succeeded(self, run_id: str) -> set[str]:
         """Mark an inline run succeeded so subsequent duplicates remain suppressed."""
         async with self._lock:
             rec = self._runs.get(run_id)
             if rec is not None:
                 rec.state = "succeeded"
                 rec.updated_at = self._now()
-            self._prune_locked()
+            return self._prune_locked()
 
     async def accept(self, event: AcceptedEvent) -> Receipt:
         async with self._lock:

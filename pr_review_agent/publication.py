@@ -73,6 +73,14 @@ class InMemoryTaskResultStore:
                 if rid == run_id
             }
 
+    async def evict_runs(self, run_ids: set[str]) -> None:
+        if not run_ids:
+            return
+        async with self._lock:
+            stale = [key for key in self._rows if key[0] in run_ids]
+            for key in stale:
+                self._rows.pop(key, None)
+
 
 class PostgresTaskResultStore:
     def __init__(self, pool: Any) -> None:
@@ -209,6 +217,18 @@ class InMemoryPublicationStore:
             if op is None:
                 return None
             return self._by_op[op].model_copy(deep=True)
+
+    async def evict_runs(self, run_ids: set[str], *, include_pending: bool = False) -> None:
+        if not run_ids:
+            return
+        removable = {"published", "skipped", "superseded", "failed"}
+        if include_pending:
+            removable.add("pending")
+        async with self._lock:
+            for op_id, intent in list(self._by_op.items()):
+                if intent.run_id in run_ids and intent.state in removable:
+                    self._by_op.pop(op_id, None)
+                    self._by_target.pop((intent.run_id, intent.kind, intent.target_key), None)
 
 
 class PostgresPublicationStore:

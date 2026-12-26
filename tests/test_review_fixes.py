@@ -1103,6 +1103,57 @@ class PR32ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await ctx.close()
 
+    async def test_f10_inline_retention_evicts_task_patches_and_settled_intents_but_keeps_ambiguous(self):
+        ctx = AppContext(_settings())
+        try:
+            ctx.job_store._max_retained_records = 1
+            _configure_fake_gh(ctx.github_client, ctx.settings, head_sha="head-1")
+            ctx.llm_client.chat = AsyncMock(
+                side_effect=[
+                    json.dumps({"assessment": "APPROVE", "summary": "Safe 1.", "issues": []}),
+                    "- clean 1",
+                    json.dumps({"assessment": "APPROVE", "summary": "Safe 2.", "issues": []}),
+                    "- clean 2",
+                ]
+            )
+            handler = WebhookHandler(ctx)
+            r1 = await handler.handle_webhook(_req("pull_request", _pr_payload(head_sha="head-1"), "d-ev1"))
+            self.assertEqual(r1.status_code, 200)
+            first_run = json.loads(r1.body)["run_id"]
+            self.assertTrue(await ctx.task_store.get_all(first_run))
+
+            _configure_fake_gh(ctx.github_client, ctx.settings, head_sha="head-2")
+            r2 = await handler.handle_webhook(_req("pull_request", _pr_payload(head_sha="head-2"), "d-ev2"))
+            self.assertEqual(r2.status_code, 200)
+            second_run = json.loads(r2.body)["run_id"]
+
+            self.assertEqual(await ctx.task_store.get_all(first_run), {})
+            self.assertIsNone(await ctx.publication_store.get_by_target(first_run, "review", "summary"))
+            self.assertTrue(await ctx.task_store.get_all(second_run))
+            self.assertIsNotNone(await ctx.publication_store.get_by_target(second_run, "review", "summary"))
+
+            # Ambiguous intent must survive eviction so lookup-only reconciliation still works.
+            from pr_review_agent.publication import PublicationIntent
+
+            await ctx.publication_store.get_or_create_intent(
+                PublicationIntent(
+                    operation_id="op-amb-keep",
+                    run_id="run-amb-keep",
+                    kind="reply",
+                    target_key="comment:42",
+                    installation_id=1,
+                    repository_id="owner/repo",
+                    pr_number=7,
+                    intended_base_sha="base-1",
+                    intended_commit_sha="head-2",
+                    state="ambiguous",
+                )
+            )
+            await ctx.publication_store.evict_runs({"run-amb-keep"}, include_pending=True)
+            self.assertIsNotNone(await ctx.publication_store.get_by_target("run-amb-keep", "reply", "comment:42"))
+        finally:
+            await ctx.close()
+
     async def test_13_review_engine_pydantic_ai_dispatches_without_legacy_llm_chat(self):
         fake_model = TestModel(custom_output_args={"summary": "Safe.", "candidates": [], "limitations": [], "refused": False})
         ctx = AppContext(_settings(review_engine="pydantic_ai"), pydantic_ai_model=fake_model)

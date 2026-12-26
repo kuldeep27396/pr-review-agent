@@ -104,6 +104,14 @@ class AppContext:
         await self.llm_client.aclose()
         await self.job_store.aclose()
 
+    async def evict_inline_runs(self, run_ids: set[str], *, include_pending: bool = False) -> None:
+        if self.durable_queue_enabled or not run_ids:
+            return
+        if isinstance(self.task_store, InMemoryTaskResultStore):
+            await self.task_store.evict_runs(run_ids)
+        if isinstance(self.publication_store, InMemoryPublicationStore):
+            await self.publication_store.evict_runs(run_ids, include_pending=include_pending)
+
     def verify_signature(self, payload: bytes, signature: str | None) -> bool:
         if not signature or not self.settings.github_webhook_secret:
             return False

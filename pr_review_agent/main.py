@@ -1,15 +1,26 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import uvicorn
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
 
 from pr_review_agent.app_context import AppContext
 from pr_review_agent.webhook_handler import WebhookHandler
 
-app = FastAPI(title="GitHub PR Review Agent", version="2.0.0")
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+ASSETS_DIR = STATIC_DIR / "assets"
+
+app = FastAPI(title="StaffReview — Open-Source AI PR Review Agent", version="2.0.0")
 context = AppContext()
 handler = WebhookHandler(context)
+
+if ASSETS_DIR.is_dir():
+    app.mount("/assets", StaticFiles(directory=str(ASSETS_DIR)), name="assets")
+if STATIC_DIR.is_dir():
+    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
 @app.on_event("startup")
@@ -29,7 +40,19 @@ async def on_shutdown() -> None:
 
 
 @app.get("/")
-async def root() -> JSONResponse:
+async def root(request: Request) -> Response:
+    accept = (request.headers.get("accept") or "").lower()
+    index_file = STATIC_DIR / "index.html"
+    if "text/html" in accept and index_file.is_file():
+        return FileResponse(index_file, media_type="text/html")
+    return handler.root_response()
+
+
+@app.get("/showcase")
+async def showcase() -> Response:
+    index_file = STATIC_DIR / "index.html"
+    if index_file.is_file():
+        return FileResponse(index_file, media_type="text/html")
     return handler.root_response()
 
 

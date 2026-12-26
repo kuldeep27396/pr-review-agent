@@ -1,0 +1,495 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>StaffReview — Open-Source AI Pull Request Reviewer</title>
+    <meta
+      name="description"
+      content="StaffReview is an open-source, diff-aware AI PR review agent built with Python, LangGraph, Pydantic AI, and Groq. Install the GitHub App or fork and self-host with full control."
+    />
+    <meta property="og:title" content="StaffReview — Open-Source AI Pull Request Reviewer" />
+    <meta
+      property="og:description"
+      content="Catch real bugs, security risks, and cross-file regressions right inside GitHub PRs. Zero auto-approvals on incomplete reviews. Built by Kuldeep Pal."
+    />
+    <meta property="og:image" content="/assets/hero-studio.jpg" />
+    <link rel="icon" type="image/png" href="/assets/staffreview-logo.png" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <div class="scroll-progress" id="scroll-progress" aria-hidden="true"></div>
+
+    <header class="site-header">
+      <div class="container nav-row">
+        <a class="brand" href="#top">
+          <img src="/assets/staffreview-logo.png" alt="StaffReview logo" />
+          <span>StaffReview</span>
+        </a>
+        <nav class="nav-links" aria-label="Primary">
+          <a href="#why">Product</a>
+          <a href="#simulator">How retries work</a>
+          <a href="#architecture">Architecture</a>
+          <a href="#compare">Compare</a>
+          <a href="#privacy">Privacy</a>
+          <a href="#install">Get started</a>
+        </nav>
+        <div class="nav-actions">
+          <a class="btn btn-ghost" href="https://github.com/kuldeep27396/pr-review-agent" target="_blank" rel="noreferrer">GitHub</a>
+          <a class="btn btn-primary" href="https://github.com/apps/staffreview" target="_blank" rel="noreferrer">Install app</a>
+        </div>
+      </div>
+    </header>
+
+    <main id="top">
+      <!-- Hero -->
+      <section class="hero">
+        <div class="container hero-grid">
+          <div class="hero-copy">
+            <div class="hero-badge">
+              <span class="status-dot" aria-hidden="true"></span>
+              <span>Live GitHub App, MIT open source</span>
+            </div>
+            <h1>Senior-level PR reviews you can actually inspect and own.</h1>
+            <p class="hero-lead">
+              StaffReview catches security flaws, logic bugs, and broken callers right on the lines you changed — with deterministic safety rules that never approve failed or stale checks. Install the hosted app in two minutes or fork and self-host on your own keys.
+            </p>
+            <div class="hero-ctas">
+              <a class="btn btn-primary" href="https://github.com/apps/staffreview" target="_blank" rel="noreferrer">Install StaffReview on GitHub</a>
+              <a class="btn btn-secondary" href="https://github.com/kuldeep27396/pr-review-agent/pull/31" target="_blank" rel="noreferrer">See live PR #31 demo</a>
+            </div>
+            <p class="hero-byline">
+              Built by <a href="https://kuldeep-pal.in" target="_blank" rel="noreferrer">Kuldeep Pal (kuldeep-pal.in)</a> in pure Python with FastAPI, LangGraph, Pydantic AI, and Groq.
+            </p>
+          </div>
+          <div class="hero-visual">
+            <div class="hero-image-wrap">
+              <img
+                src="/assets/hero-studio.jpg"
+                alt="Isometric illustration of frosted glass code diff sheets inspected by a cobalt magnifying prism with emerald checkmarks and an amber caution indicator"
+              />
+            </div>
+            <div class="hero-float-note">
+              <strong>Live timing on PR #32</strong>
+              Pushed commit <code>c656f78</code> at 08:21:12Z; StaffReview posted its review at 08:21:22Z — 10 seconds end to end.
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Real verified metrics ribbon -->
+      <section class="metrics-band" aria-label="Verified repository and app metrics">
+        <div class="container">
+          <div class="metrics-grid">
+            <div class="metric-item">
+              <div class="metric-value">10s</div>
+              <div class="metric-label">Fastest observed PR #32 review</div>
+            </div>
+            <div class="metric-item">
+              <div class="metric-value">32 PRs</div>
+              <div class="metric-label">Built and tested in public</div>
+            </div>
+            <div class="metric-item">
+              <div class="metric-value">11</div>
+              <div class="metric-label">Automated StaffReview runs on repo</div>
+            </div>
+            <div class="metric-item">
+              <div class="metric-value">127</div>
+              <div class="metric-label">Unit &amp; live Postgres tests</div>
+            </div>
+            <div class="metric-item">
+              <div class="metric-value">18/18</div>
+              <div class="metric-label">Offline evals on both engines</div>
+            </div>
+            <div class="metric-item">
+              <div class="metric-value">31</div>
+              <div class="metric-label">Supported file extensions</div>
+            </div>
+          </div>
+          <p class="metrics-footnote">
+            Real metrics pulled directly from kuldeep27396/pr-review-agent on December 26, 2026 (78 commits on PR #32 branch, 50 on main, 0 forbidden approvals in offline evals, MIT license).
+          </p>
+        </div>
+      </section>
+
+      <!-- 50% Product / Business + Real PR Showcase -->
+      <section class="section" id="why">
+        <div class="container why-grid">
+          <div>
+            <div class="section-head" style="margin-bottom: 28px;">
+              <span class="kicker-pill kicker-amber">Why we built it</span>
+              <h2>Fast feedback for developers. Real confidence before merge.</h2>
+              <p>
+                Most teams face a frustrating tradeoff: pay per seat for a black-box review bot that leaves noisy style comments, or wait hours for a senior engineer to catch a missing auth check. StaffReview closes that gap in the open.
+              </p>
+            </div>
+            <div class="story-column">
+              <div class="story-block">
+                <h3>Signal over style spam</h3>
+                <p>Diff-aware parsing anchors comments strictly to modified lines and prioritizes security flaws, logic bugs, and broken callers over formatting nitpicks.</p>
+              </div>
+              <div class="story-block accent-emerald">
+                <h3>Honest about incomplete reviews</h3>
+                <p>If a provider times out, a file hits the cap, or verification fails, StaffReview explicitly discloses partial coverage and refuses to approve.</p>
+              </div>
+              <div class="story-block accent-amber">
+                <h3>Interactive senior teammate</h3>
+                <p>Mention <code>@agent</code> in any thread to ask follow-up questions, or run <code>/staff-review</code> to request a fresh full review on demand.</p>
+              </div>
+              <div class="story-block accent-coral">
+                <h3>Zero vendor lock-in</h3>
+                <p>MIT licensed with bring-your-own API keys. Start with the hosted GitHub App today, then move inside your own VPC whenever compliance demands it.</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="pr-window" aria-label="Real StaffReview GitHub outputs">
+            <div class="pr-window-bar">
+              <div class="pr-window-dots" aria-hidden="true">
+                <span></span><span></span><span></span>
+              </div>
+              <div class="tab-strip" role="tablist" aria-label="Choose pull request example">
+                <button class="tab-btn active" type="button" role="tab" aria-selected="true" data-pr-tab="pr31">Live PR #31</button>
+                <button class="tab-btn" type="button" role="tab" aria-selected="false" data-pr-tab="pr32">Self-review PR #32</button>
+              </div>
+            </div>
+            <div class="pr-window-body" id="pr-showcase-body"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Interactive Commit & Duplicate Simulator -->
+      <section class="section section-tint" id="simulator">
+        <div class="container">
+          <div class="section-head">
+            <span class="kicker-pill">Reliability you can click through</span>
+            <h2>How StaffReview handles duplicates and every commit after.</h2>
+            <p>
+              Step through a real pull request lifecycle to see how webhook retries stay idempotent, unrelated pushes carry blockers silently, and fixes require fresh code evidence before closing.
+            </p>
+          </div>
+
+          <div class="sim-controls" role="group" aria-label="Pull request lifecycle steps">
+            <button class="sim-step active" type="button" aria-pressed="true" data-sim-step="open">
+              <span class="sim-step-num">1</span>
+              <strong>PR opened (Commit A)</strong>
+              <span>Pin revision &amp; flag blocker</span>
+            </button>
+            <button class="sim-step" type="button" aria-pressed="false" data-sim-step="unrelated">
+              <span class="sim-step-num">2</span>
+              <strong>Unrelated edit (Commit B)</strong>
+              <span>Keep blocker without spam</span>
+            </button>
+            <button class="sim-step" type="button" aria-pressed="false" data-sim-step="duplicate">
+              <span class="sim-step-num">3</span>
+              <strong>Webhook retry (Dup)</strong>
+              <span>Reconcile, zero double-posts</span>
+            </button>
+            <button class="sim-step" type="button" aria-pressed="false" data-sim-step="fix">
+              <span class="sim-step-num">4</span>
+              <strong>Fix pushed (Commit C)</strong>
+              <span>Verify quote before closing</span>
+            </button>
+          </div>
+
+          <div class="sim-stage" id="sim-stage" aria-live="polite"></div>
+        </div>
+      </section>
+
+      <!-- 50% Engineering — High-Level Architecture (Deep Navy) -->
+      <section class="section section-navy" id="architecture">
+        <div class="container">
+          <div class="section-head">
+            <span class="kicker-pill">High-level architecture</span>
+            <h2>Four isolated layers designed for crash recovery and fast reviews.</h2>
+            <p>
+              Every GitHub event flows through a stateless webhook edge, an optional durable PostgreSQL queue with leased workers, dual review engines, and an idempotent publisher guarded by deterministic Python policy.
+            </p>
+          </div>
+
+          <div class="arch-visual">
+            <img
+              src="/assets/architecture-flow.jpg"
+              alt="Four modular stages connected left to right: webhook node, durable queue cylinder, dual AI specialist and verifier lenses, and verified review output shield"
+            />
+          </div>
+
+          <div class="arch-layers" role="group" aria-label="Architecture layers">
+            <button class="arch-layer-btn active" type="button" aria-pressed="true" data-arch-layer="ingress">
+              <span class="arch-layer-tag" style="background: #2457ff;"></span>
+              <strong>1. Webhook ingress</strong>
+              <p>HMAC verification, routing, and 202 queue ack or inline run.</p>
+            </button>
+            <button class="arch-layer-btn" type="button" aria-pressed="false" data-arch-layer="queue">
+              <span class="arch-layer-tag" style="background: #ff8a1e;"></span>
+              <strong>2. Queue &amp; worker</strong>
+              <p>PostgreSQL leases, heartbeats, and crash-safe recovery.</p>
+            </button>
+            <button class="arch-layer-btn" type="button" aria-pressed="false" data-arch-layer="engine">
+              <span class="arch-layer-tag" style="background: #8b7dff;"></span>
+              <strong>3. Review &amp; verifier</strong>
+              <p>Diff-aware analysis with Groq/OpenAI and quote checks.</p>
+            </button>
+            <button class="arch-layer-btn" type="button" aria-pressed="false" data-arch-layer="publisher">
+              <span class="arch-layer-tag" style="background: #0ba376;"></span>
+              <strong>4. Policy &amp; publisher</strong>
+              <p>Deterministic verdict gate and bot-marker reconciliation.</p>
+            </button>
+          </div>
+
+          <div class="arch-detail" id="arch-detail" aria-live="polite"></div>
+
+          <div class="release-note" style="background: rgba(255, 138, 30, 0.12); border-color: rgba(255, 138, 30, 0.42); color: #ffd9b3;">
+            <strong>Production transparency:</strong> Today's live GitHub App on <code>main</code> runs the fast inline Vercel serverless path with Groq. The durable PostgreSQL queue, two-worker crash recovery, and multi-specialist Pydantic AI verifier are built, tested on Python 3.11 &amp; 3.12 with live Postgres CI in PR #32, and ready for worker cutover.
+          </div>
+        </div>
+      </section>
+
+      <!-- Open-source Comparison: StaffReview vs CodeRabbit -->
+      <section class="section" id="compare">
+        <div class="container">
+          <div class="section-head">
+            <span class="kicker-pill kicker-emerald">How it compares</span>
+            <h2>An open-source alternative to CodeRabbit you can inspect line by line.</h2>
+            <p>
+              CodeRabbit is a strong commercial SaaS reviewer. StaffReview targets teams and engineers who want transparent prompts, bring-your-own models, self-hosting, and strict failure-honest review policies.
+            </p>
+          </div>
+
+          <div class="table-wrap">
+            <table class="compare-table">
+              <thead>
+                <tr>
+                  <th>Capability</th>
+                  <th class="col-staff">StaffReview (Open Source)</th>
+                  <th>CodeRabbit (Commercial SaaS)</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>License &amp; source access</strong></td>
+                  <td class="col-staff"><span class="check-yes">MIT open source</span> — fork, audit, and extend every prompt and guard.</td>
+                  <td><span class="check-note">Proprietary closed-source SaaS platform.</span></td>
+                </tr>
+                <tr>
+                  <td><strong>Cost &amp; pricing model</strong></td>
+                  <td class="col-staff"><span class="check-yes">Free software</span> — pay only your own Groq or OpenAI tokens plus hosting.</td>
+                  <td><span class="check-note">Free for public repos; per-seat paid plans for private teams.</span></td>
+                </tr>
+                <tr>
+                  <td><strong>Self-hosting &amp; VPC control</strong></td>
+                  <td class="col-staff"><span class="check-yes">Yes</span> — Dockerfile, docker-compose, Render, Railway, or Vercel templates included.</td>
+                  <td><span class="check-note">Managed cloud (enterprise tiers offer dedicated options).</span></td>
+                </tr>
+                <tr>
+                  <td><strong>Model &amp; provider choice</strong></td>
+                  <td class="col-staff"><span class="check-yes">BYOK</span> — swap Groq (<code>openai/gpt-oss-120b</code>, Llama 3.3) or OpenAI with fallback providers.</td>
+                  <td><span class="check-note">Provider-managed model routing.</span></td>
+                </tr>
+                <tr>
+                  <td><strong>Failure &amp; coverage honesty</strong></td>
+                  <td class="col-staff"><span class="check-yes">Hard-enforced in code</span> — timeouts, caps, and unverified high claims never auto-approve.</td>
+                  <td><span class="check-note">Vendor-controlled review summary behavior.</span></td>
+                </tr>
+                <tr>
+                  <td><strong>Duplicate &amp; retry protection</strong></td>
+                  <td class="col-staff"><span class="check-yes">Built-in</span> — operation markers, lookup-only ambiguous recovery, and lease fencing (PR #32).</td>
+                  <td><span class="check-note">Managed internally (not publicly inspectable).</span></td>
+                </tr>
+                <tr>
+                  <td><strong>Turnkey polish &amp; IDE plugins</strong></td>
+                  <td class="col-staff"><span class="check-note">GitHub PRs, threads, and <code>/staff-review</code> today.</span></td>
+                  <td><span class="check-yes">Broader ecosystem</span> — IDE extensions, Jira/Linear links, managed analytics.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p class="compare-disclaimer">
+            CodeRabbit feature summary reflects publicly known commercial positioning as of 2026; exact tier details may change.
+          </p>
+        </div>
+      </section>
+
+      <!-- Data Privacy & Security -->
+      <section class="section section-tint" id="privacy">
+        <div class="container privacy-grid">
+          <div class="privacy-visual">
+            <img
+              src="/assets/privacy-vault.jpg"
+              alt="Translucent cobalt shield protecting isolated repository folders with an emerald padlock and amber pause toggle"
+            />
+          </div>
+          <div>
+            <div class="section-head" style="margin-bottom: 24px;">
+              <span class="kicker-pill">Data privacy &amp; security</span>
+              <h2>Your code stays scoped, pinned, and never trapped in checkpoints.</h2>
+              <p>
+                Built like security-critical infrastructure: narrow GitHub permissions, untrusted PR branches cannot override repo rules, and secrets stay out of logs and databases.
+              </p>
+            </div>
+            <ul class="privacy-list">
+              <li>
+                <span class="privacy-dot" style="background: var(--cobalt);"></span>
+                <div>
+                  <strong>Minimal GitHub App permissions</strong>
+                  <span>Requests only read access to contents/metadata/packages and write access to pull requests and issue comments.</span>
+                </div>
+              </li>
+              <li>
+                <span class="privacy-dot" style="background: var(--emerald);"></span>
+                <div>
+                  <strong>Trusted base-branch rules only</strong>
+                  <span><code>.pr_review_agent.toml</code> is loaded strictly from the merge base SHA, so an untrusted fork PR cannot weaken guardrails or invent bot aliases.</span>
+                </div>
+              </li>
+              <li>
+                <span class="privacy-dot" style="background: var(--amber);"></span>
+                <div>
+                  <strong>No tokens or source code in graph checkpoints</strong>
+                  <span>Installation tokens, raw patches, and source excerpts live only in ephemeral request memory — verified by automated Postgres sentinel tests.</span>
+                </div>
+              </li>
+              <li>
+                <span class="privacy-dot" style="background: var(--coral);"></span>
+                <div>
+                  <strong>Instant emergency pause</strong>
+                  <span>Set <code>PUBLICATION_MODE=off</code> to stop all GitHub writes immediately without losing queued receipts or history.</span>
+                </div>
+              </li>
+              <li>
+                <span class="privacy-dot" style="background: var(--ink);"></span>
+                <div>
+                  <strong>Full ownership when self-hosted</strong>
+                  <span>On the hosted app, diffs are sent transiently to the configured LLM provider (Groq/OpenAI) solely to generate your review. Self-host to route strictly through your own accounts and retention policies.</span>
+                </div>
+              </li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- Install / Fork & Self-Host -->
+      <section class="section" id="install">
+        <div class="container">
+          <div class="section-head">
+            <span class="kicker-pill kicker-emerald">Start in minutes</span>
+            <h2>Install on your repo today, or fork and run it yourself.</h2>
+            <p>
+              Try the published GitHub App with zero infrastructure, or deploy your own private copy on Docker, Render, Railway, or Vercel.
+            </p>
+          </div>
+
+          <div class="setup-switch" role="tablist" aria-label="Setup mode">
+            <button class="active" type="button" role="tab" aria-selected="true" data-setup-mode="hosted">Install hosted app</button>
+            <button type="button" role="tab" aria-selected="false" data-setup-mode="selfhost">Fork &amp; self-host</button>
+          </div>
+
+          <div class="setup-panel" id="panel-hosted" role="tabpanel">
+            <div class="step-block">
+              <div class="step-index">1</div>
+              <h3>Install StaffReview on GitHub</h3>
+              <p>Open the GitHub App page and pick either all repositories or a single test repository you own.</p>
+              <a class="btn btn-primary" href="https://github.com/apps/staffreview" target="_blank" rel="noreferrer">Open GitHub App</a>
+            </div>
+            <div class="step-block">
+              <div class="step-index">2</div>
+              <h3>Open or update a pull request</h3>
+              <p>StaffReview automatically triggers on <code>opened</code>, <code>synchronize</code>, <code>reopened</code>, and <code>ready_for_review</code> events.</p>
+              <div class="code-copy-box">
+                <pre id="cmd-comment">@agent why is this risky?
+/staff-review focus on auth</pre>
+                <button class="copy-btn" type="button" data-copy="cmd-comment">Copy</button>
+              </div>
+            </div>
+            <div class="step-block">
+              <div class="step-index">3</div>
+              <h3>Tune rules on your base branch</h3>
+              <p>Optional: add <code>.pr_review_agent.toml</code> to customize ignored globs, aliases, or max files reviewed.</p>
+              <div class="code-copy-box">
+                <pre id="cmd-toml">[review]
+max_files_to_review = 10
+exclude_patterns = ["vendor/**"]
+bot_aliases = ["@agent"]</pre>
+                <button class="copy-btn" type="button" data-copy="cmd-toml">Copy</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="setup-panel hidden" id="panel-selfhost" role="tabpanel">
+            <div class="step-block">
+              <div class="step-index">1</div>
+              <h3>Fork and clone the repo</h3>
+              <p>Bring your own GitHub App ID, private key, webhook secret, and Groq or OpenAI key in <code>.env</code>.</p>
+              <div class="code-copy-box">
+                <pre id="cmd-clone">git clone https://github.com/kuldeep27396/pr-review-agent
+cd pr-review-agent
+cp .env.example .env</pre>
+                <button class="copy-btn" type="button" data-copy="cmd-clone">Copy</button>
+              </div>
+            </div>
+            <div class="step-block">
+              <div class="step-index">2</div>
+              <h3>Run web + durable worker</h3>
+              <p>Apply SQL migrations <code>001–005.sql</code> and start PostgreSQL, the FastAPI webhook server, and the leased worker.</p>
+              <div class="code-copy-box">
+                <pre id="cmd-docker">docker compose up --build
+# health: GET /health
+# ready:  GET /ready</pre>
+                <button class="copy-btn" type="button" data-copy="cmd-docker">Copy</button>
+              </div>
+            </div>
+            <div class="step-block">
+              <div class="step-index">3</div>
+              <h3>Verify offline before enabling writes</h3>
+              <p>Run the full test suite and both engine offline replay suites (zero network access, zero token spend).</p>
+              <div class="code-copy-box">
+                <pre id="cmd-eval">python -m unittest discover -s tests
+python -m evals.replay --offline --engine legacy
+python -m evals.replay --offline --engine pydantic_ai</pre>
+                <button class="copy-btn" type="button" data-copy="cmd-eval">Copy</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Builder & Recruiter Footer -->
+    <footer class="builder-band">
+      <div class="container">
+        <div class="builder-grid">
+          <div>
+            <div class="builder-identity">
+              <img src="/assets/staffreview-logo.png" alt="StaffReview mark" />
+              <div>
+                <h2>Built by Kuldeep Pal</h2>
+                <p class="builder-sub">Full-stack &amp; AI systems engineer — kuldeep-pal.in</p>
+              </div>
+            </div>
+            <p>
+              StaffReview started as a weekend experiment to eliminate slow, shallow PR reviews and grew into a reliability-hardened open-source system with snapshot pinning, idempotent GitHub publication, multi-agent verification, live PostgreSQL CI recovery tests, and offline regression evaluations.
+            </p>
+          </div>
+          <div class="builder-links">
+            <a class="btn btn-primary" href="https://kuldeep-pal.in" target="_blank" rel="noreferrer">Visit kuldeep-pal.in</a>
+            <a class="btn btn-dark-secondary" href="https://github.com/apps/staffreview" target="_blank" rel="noreferrer">GitHub App</a>
+            <a class="btn btn-dark-secondary" href="https://github.com/kuldeep27396/pr-review-agent" target="_blank" rel="noreferrer">Source repo</a>
+            <a class="btn btn-dark-secondary" href="https://github.com/kuldeep27396/pr-review-agent/pull/32" target="_blank" rel="noreferrer">PR #32 deep dive</a>
+          </div>
+        </div>
+        <div class="footer-bottom">
+          <span>StaffReview — MIT licensed open-source software by <a href="https://kuldeep-pal.in" target="_blank" rel="noreferrer">Kuldeep Pal</a>.</span>
+          <span>API status: <a href="/health">/health</a> | Readiness: <a href="/ready">/ready</a> | Showcase: <a href="/showcase">/showcase</a></span>
+        </div>
+      </div>
+    </footer>
+
+    <script src="/static/app.js"></script>
+  </body>
+</html>

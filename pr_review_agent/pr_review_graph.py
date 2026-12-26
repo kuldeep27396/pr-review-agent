@@ -7,6 +7,13 @@ from pydantic import Field
 
 from pr_review_agent.config import Settings
 from pr_review_agent.diff import ReviewManifest
+from pr_review_agent.findings import (
+    FindingCandidate,
+    FindingStore,
+    InMemoryFindingStore,
+    TaskOutcome,
+    reconcile,
+)
 from pr_review_agent.github import GitHubClient
 from pr_review_agent.llm import LLMClient
 from pr_review_agent.models import (
@@ -149,10 +156,12 @@ def build_pr_review_graph(
     publisher: Publisher | None = None,
     runtime: GraphRuntime | None = None,
     job_store: Any = None,
+    finding_store: FindingStore | None = None,
 ):
     rt = runtime or GraphRuntime()
     tasks = task_store or InMemoryTaskResultStore()
     pub_store = publication_store or InMemoryPublicationStore()
+    findings_repo = finding_store or InMemoryFindingStore()
     pub = publisher or Publisher(github_client, pub_store, logger, job_store=job_store)
 
     def _run_key(state: PRReviewGraphState) -> str:
@@ -276,6 +285,16 @@ def build_pr_review_graph(
                 pr_context.head_sha,
                 token,
             )
+            # GitHub compare API caps files at 300; fall back to full manifest on uncertain/truncated compare.
+            if len(include_paths) >= 300 or not include_paths:
+                logger.warning(
+                    "Incremental compare uncertain or truncated; falling back to full manifest owner=%s repo=%s pr=%s count=%s",
+                    state.owner,
+                    state.repo,
+                    state.pr_number,
+                    len(include_paths),
+                )
+                return {"include_paths": None}
             return {"include_paths": sorted(include_paths)}
         except Exception:
             logger.exception(
@@ -366,6 +385,95 @@ def build_pr_review_graph(
         for tid, prior in prior_results.items():
             if prior.status == "completed" and tid not in completed_ids:
                 completed_ids.append(tid)
+
+        # Reconcile cross-commit PR findings memory.
+        scope = Scope(
+            installation_id=state.installation_id,
+            repository_id=state.repository_id or f"{state.owner}/{state.repo}",
+            pr_number=state.pr_number,
+        )
+        snapshot = Snapshot(
+            scope=scope,
+            base_sha=pr_context.base_sha or state.base_sha,
+            merge_base_sha=pr_context.merge_base_sha or pr_context.base_sha or state.base_sha,
+            head_sha=pr_context.head_sha or state.head_sha,
+        )
+        prior_findings = await findings_repo.list_findings(scope)
+        removed_paths = {f.path for f in files if f.status == "removed"}
+        renamed_map = {f.previous_path: f.path for f in files if f.previous_path}
+        task_outcomes: list[TaskOutcome] = []
+        for analysis in review.analyses:
+            t_status: Literal["completed", "failed", "skipped"] = (
+                "failed" if analysis.errored else ("skipped" if analysis.skipped else "completed")
+            )
+            candidates = [
+                FindingCandidate(
+                    category=issue.issue_type,
+                    severity=issue.severity,
+                    canonical_symbol="",
+                    root_cause=issue.message,
+                    primary_path=analysis.path,
+                    display_line=issue.line,
+                    evidence_anchors=[analysis.path],
+                    verified=False,
+                    message=issue.message,
+                )
+                for issue in analysis.issues
+            ]
+            task_outcomes.append(
+                TaskOutcome(
+                    task_id=f"file:{analysis.path}",
+                    path=analysis.path,
+                    status=t_status,
+                    candidates=candidates,
+                )
+            )
+        reconciliation = reconcile(
+            prior_findings,
+            task_outcomes,
+            snapshot,
+            removed_paths=removed_paths,
+            renamed_map=renamed_map,
+        )
+        await findings_repo.save_reconciliation(scope, reconciliation)
+
+        # Incorporate carried blockers / unresolved findings into the PR-wide decision.
+        from pr_review_agent.policy import ReviewFacts, decide
+
+        if reconciliation.carried_findings or reconciliation.has_uncertain_prior_blocker:
+            all_current_issues = [
+                issue for a in review.analyses if not a.errored and not a.skipped for issue in a.issues
+            ]
+            facts = ReviewFacts(
+                eligible_count=max(1, len(review.analyses)),
+                completed_count=sum(1 for a in review.analyses if not a.errored and not a.skipped),
+                failed_count=sum(1 for a in review.analyses if a.errored),
+                skipped_required_count=sum(1 for a in review.analyses if a.skipped),
+                coverage_override=review.coverage,
+                uncertain_prior_blocker=reconciliation.has_uncertain_prior_blocker,
+                has_carried_confirmed_blocker=reconciliation.has_carried_confirmed_blocker,
+                has_open_finding=reconciliation.has_open_finding or bool(all_current_issues),
+                open_high_or_critical_unverified=(
+                    reconciliation.has_open_carried_high_unverified
+                    or any(i.severity in {"high", "critical"} for i in all_current_issues)
+                ),
+                publication_mode=effective_settings.publication_mode,
+                post_review_summary=effective_settings.post_review_summary,
+            )
+            reconciled_decision = decide(facts)
+            carried_section = "\n\n### Carried Findings\n\n" + "\n".join(
+                f"- `{f.primary_path}:{f.display_line}` [{f.status}/{f.severity}] {f.root_cause}"
+                for f in reconciliation.carried_findings
+            )
+            review = review.model_copy(
+                update={
+                    "coverage": reconciled_decision.coverage,
+                    "recommendation": reconciled_decision.recommendation,
+                    "event": reconciled_decision.github_event,
+                    "reasons": reconciled_decision.reasons,
+                    "body": review.body + (carried_section if reconciliation.carried_findings else ""),
+                }
+            )
 
         rt.reviews[run_id] = review
         if review.event is None:
@@ -469,5 +577,6 @@ def build_pr_review_graph(
     compiled.runtime = rt  # type: ignore[attr-defined]
     compiled.task_store = tasks  # type: ignore[attr-defined]
     compiled.publication_store = pub_store  # type: ignore[attr-defined]
+    compiled.finding_store = findings_repo  # type: ignore[attr-defined]
     compiled.publisher = pub  # type: ignore[attr-defined]
     return compiled

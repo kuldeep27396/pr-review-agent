@@ -5,6 +5,7 @@ import hmac
 from typing import Any
 
 from pr_review_agent.config import Settings, get_settings
+from pr_review_agent.findings import FindingStore, InMemoryFindingStore
 from pr_review_agent.github import GitHubClient
 from pr_review_agent.jobs import (
     InMemoryJobStore,
@@ -47,6 +48,7 @@ class AppContext:
         job_store: JobStore | None = None,
         publication_store: PublicationStore | None = None,
         task_store: TaskResultStore | None = None,
+        finding_store: FindingStore | None = None,
         checkpointer: Any = None,
     ) -> None:
         self.settings = settings or get_settings()
@@ -65,6 +67,7 @@ class AppContext:
             self.job_store = InMemoryJobStore(max_attempts=self.settings.worker_max_attempts)
         self.publication_store: PublicationStore = publication_store or InMemoryPublicationStore()
         self.task_store: TaskResultStore = task_store or InMemoryTaskResultStore()
+        self.finding_store: FindingStore = finding_store or InMemoryFindingStore()
         self.publisher = Publisher(
             self.github_client,
             self.publication_store,
@@ -80,6 +83,7 @@ class AppContext:
             checkpointer=checkpointer,
             task_store=self.task_store,
             publication_store=self.publication_store,
+            finding_store=self.finding_store,
             publisher=self.publisher,
             runtime=self.graph_runtime,
             job_store=self.job_store if self.durable_queue_enabled else None,

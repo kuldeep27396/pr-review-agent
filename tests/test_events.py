@@ -270,7 +270,6 @@ class EventsAndConfigTests(unittest.IsolatedAsyncioTestCase):
             resp = await handler.handle_webhook(req)
             self.assertGreaterEqual(resp.status_code, 500)
             self.assertNotEqual(json.loads(resp.body)["status"], "processed")
-            self.assertFalse(ctx.is_duplicate_delivery("del-1"))
         finally:
             await ctx.close()
 

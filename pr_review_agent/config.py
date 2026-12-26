@@ -75,6 +75,13 @@ class Settings(BaseSettings):
     environment: str = Field(default="production", validation_alias="NODE_ENV")
     log_level: str = Field(default="INFO", validation_alias="LOG_LEVEL")
     log_format: Literal["plain", "json"] = Field(default="plain", validation_alias="LOG_FORMAT")
+    database_url: str | None = Field(default=None, validation_alias="DATABASE_URL")
+    worker_lease_seconds: int = Field(default=60, ge=5, validation_alias="WORKER_LEASE_SECONDS")
+    worker_heartbeat_seconds: int = Field(default=20, ge=1, validation_alias="WORKER_HEARTBEAT_SECONDS")
+    worker_max_attempts: int = Field(default=3, ge=1, validation_alias="WORKER_MAX_ATTEMPTS")
+    max_concurrent_per_installation: int = Field(
+        default=2, ge=1, validation_alias="MAX_CONCURRENT_PER_INSTALLATION"
+    )
     publication_mode: Literal["off", "shadow", "advisory"] = Field(
         default="advisory",
         validation_alias="PUBLICATION_MODE",

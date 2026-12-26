@@ -170,7 +170,8 @@ Deploy requirements:
 Current Vercel note:
 
 - the app now builds on Vercel with the FastAPI entrypoint
-- for production reliability, webhook processing on Vercel should ideally avoid relying on post-response background tasks
+- when `DATABASE_URL` is configured, `POST /webhook` validates and returns `202 accepted` after committing to PostgreSQL; a web process alone cannot consume queued jobs, so run `python -m pr_review_agent.worker` separately (e.g. via Docker Compose, Render worker, or Railway worker)
+- apply additive SQL migrations under `migrations/` before starting workers; new worker deployments default to `PUBLICATION_MODE=shadow` until recovery checks pass
 
 ## Bot Controls
 

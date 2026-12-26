@@ -1,6 +1,21 @@
 version: "3.8"
 
 services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=postgres
+      - POSTGRES_DB=pr_review_agent
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d pr_review_agent"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
   github-pr-review-agent:
     build: .
     ports:
@@ -9,12 +24,33 @@ services:
       - .env
     environment:
       - NODE_ENV=production
+      - DATABASE_URL=postgresql://postgres:postgres@postgres:5432/pr_review_agent
+    depends_on:
+      postgres:
+        condition: service_healthy
     volumes:
       - ./logs:/app/logs
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:3000/health"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:3000/health')"]
       interval: 30s
       timeout: 10s
       retries: 3
       start_period: 40s
+
+  review-worker:
+    build: .
+    command: ["python", "-m", "pr_review_agent.worker"]
+    env_file:
+      - .env
+    environment:
+      - NODE_ENV=production
+      - PUBLICATION_MODE=shadow
+      - DATABASE_URL=postgresql://postgres:postgres@postgres:5432/pr_review_agent
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  pgdata:

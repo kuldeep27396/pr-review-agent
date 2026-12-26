@@ -9,6 +9,7 @@ from pydantic import BaseModel, ValidationError
 
 from pr_review_agent.app_context import AppContext
 from pr_review_agent.config import Settings
+from pr_review_agent.jobs import AcceptedEvent, DurabilityUnavailableError, RunResult
 from pr_review_agent.models import (
     ChangedFile,
     IssueCommentWebhookPayload,
@@ -111,14 +112,12 @@ class WebhookHandler:
         body = await request.body()
         signature = request.headers.get("x-hub-signature-256")
         event = request.headers.get("x-github-event")
-        delivery_id = request.headers.get("x-github-delivery", "unknown")
+        delivery_id = (request.headers.get("x-github-delivery") or "").strip()
 
         if not self.context.verify_signature(body, signature):
             raise HTTPException(status_code=401, detail="Unauthorized")
-
-        self.context.prune_deliveries()
-        if self.context.is_duplicate_delivery(delivery_id):
-            return JSONResponse({"status": "ignored", "reason": "duplicate delivery"})
+        if not delivery_id:
+            raise HTTPException(status_code=400, detail="Missing x-github-delivery header")
 
         self.context.logger.info("Received GitHub event=%s delivery=%s", event, delivery_id)
 
@@ -127,11 +126,19 @@ class WebhookHandler:
             routed = route_event(payload, self.context.settings)
             if routed.action == "skip":
                 return JSONResponse({"status": "ignored", "reason": routed.reason})
-            self.context.track_delivery(delivery_id)
-            ok = await self.process_pull_request_event(payload, delivery_id)
-            if not ok:
-                return JSONResponse({"status": "error", "reason": "processing failed"}, status_code=500)
-            return JSONResponse({"status": "processed"})
+            accepted_event = AcceptedEvent(
+                installation_id=payload.installation.id,
+                delivery_id=delivery_id,
+                event_type=event,
+                action=payload.action,
+                repository_id=f"{payload.repository.owner.login}/{payload.repository.name}",
+                pr_number=payload.pull_request.number,
+                trigger_type="review",
+                base_sha=payload.pull_request.base.sha if payload.pull_request.base else "",
+                head_sha=payload.pull_request.head.sha,
+                payload_ref={"pr_payload": payload.model_dump(mode="json")},
+            )
+            return await self._dispatch_event(accepted_event, payload, routed)
 
         if event == "pull_request_review_comment":
             payload = self._parse_payload(
@@ -142,11 +149,20 @@ class WebhookHandler:
             routed = route_event(payload, self.context.settings)
             if routed.action == "skip":
                 return JSONResponse({"status": "ignored", "reason": routed.reason})
-            self.context.track_delivery(delivery_id)
-            ok = await self.process_review_comment_event(payload, delivery_id)
-            if not ok:
-                return JSONResponse({"status": "error", "reason": "processing failed"}, status_code=500)
-            return JSONResponse({"status": "processed"})
+            accepted_event = AcceptedEvent(
+                installation_id=payload.installation.id,
+                delivery_id=delivery_id,
+                event_type=event,
+                action=payload.action,
+                repository_id=f"{payload.repository.owner.login}/{payload.repository.name}",
+                pr_number=payload.pull_request.number,
+                trigger_type="answer",
+                base_sha=payload.pull_request.base.sha if payload.pull_request.base else "",
+                head_sha=payload.pull_request.head.sha,
+                request_id=str(payload.comment.id),
+                payload_ref={"comment_payload": payload.model_dump(mode="json")},
+            )
+            return await self._dispatch_event(accepted_event, payload, routed)
 
         if event == "issue_comment":
             payload = self._parse_payload(
@@ -157,13 +173,69 @@ class WebhookHandler:
             routed = route_event(payload, self.context.settings)
             if routed.action == "skip":
                 return JSONResponse({"status": "ignored", "reason": routed.reason})
-            self.context.track_delivery(delivery_id)
-            ok = await self.process_issue_comment_event(payload, delivery_id, routed.prompt)
-            if not ok:
-                return JSONResponse({"status": "error", "reason": "processing failed"}, status_code=500)
-            return JSONResponse({"status": "processed"})
+            accepted_event = AcceptedEvent(
+                installation_id=payload.installation.id,
+                delivery_id=delivery_id,
+                event_type=event,
+                action=payload.action,
+                repository_id=f"{payload.repository.owner.login}/{payload.repository.name}",
+                pr_number=payload.issue.number,
+                trigger_type="rerun",
+                request_id=f"{payload.comment.id}:{payload.action}",
+                payload_ref={
+                    "issue_comment_payload": payload.model_dump(mode="json"),
+                    "prompt": routed.prompt,
+                },
+            )
+            return await self._dispatch_event(accepted_event, payload, routed)
 
         return JSONResponse({"status": "ignored", "reason": f"unsupported event: {event}"})
+
+    async def _dispatch_event(
+        self,
+        accepted_event: AcceptedEvent,
+        payload: ValidatedEvent,
+        routed: RoutedAction,
+    ) -> JSONResponse:
+        try:
+            receipt = await self.context.job_store.accept(accepted_event)
+        except DurabilityUnavailableError:
+            self.context.logger.error("Durable queue unavailable for delivery=%s", accepted_event.delivery_id)
+            return JSONResponse({"status": "error", "reason": "durability unavailable"}, status_code=503)
+
+        if receipt.status == "duplicate":
+            return JSONResponse(
+                {
+                    "status": "duplicate",
+                    "delivery_id": receipt.delivery_id,
+                    "run_id": receipt.run_id,
+                    "generation": receipt.generation,
+                },
+                status_code=202 if self.context.durable_queue_enabled else 200,
+            )
+
+        if self.context.durable_queue_enabled:
+            return JSONResponse(
+                {
+                    "status": "accepted",
+                    "delivery_id": receipt.delivery_id,
+                    "run_id": receipt.run_id,
+                    "generation": receipt.generation,
+                },
+                status_code=202,
+            )
+
+        # Legacy inline execution when no DATABASE_URL / durable store is configured.
+        if isinstance(payload, PullRequestWebhookPayload):
+            ok = await self.process_pull_request_event(payload, accepted_event.delivery_id)
+        elif isinstance(payload, ReviewCommentWebhookPayload):
+            ok = await self.process_review_comment_event(payload, accepted_event.delivery_id)
+        else:
+            ok = await self.process_issue_comment_event(payload, accepted_event.delivery_id, routed.prompt)
+
+        if not ok:
+            return JSONResponse({"status": "error", "reason": "processing failed"}, status_code=500)
+        return JSONResponse({"status": "processed", "run_id": receipt.run_id})
 
     def _parse_payload(self, model, body: bytes, error_detail: str):
         try:
@@ -195,7 +267,6 @@ class WebhookHandler:
             )
             return True
         except Exception:
-            self.context.clear_delivery(delivery_id)
             self.context.logger.exception("Failed processing %s/%s#%s", owner, repo, pr_number)
             return False
 
@@ -287,7 +358,6 @@ class WebhookHandler:
             )
             return True
         except Exception:
-            self.context.clear_delivery(delivery_id)
             self.context.logger.exception(
                 "Failed processing review comment owner=%s repo=%s pr=%s",
                 owner,
@@ -369,7 +439,6 @@ class WebhookHandler:
             )
             return True
         except Exception:
-            self.context.clear_delivery(delivery_id)
             self.context.logger.exception(
                 "Failed processing issue comment owner=%s repo=%s pr=%s",
                 owner,

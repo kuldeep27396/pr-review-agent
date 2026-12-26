@@ -18,12 +18,15 @@ from pr_review_agent.llm import LLMClient
 from pr_review_agent.logging_utils import configure_logging
 from pr_review_agent.models import (
     ChangedFile,
+    IssueCommentWebhookPayload,
     PullRequestWebhookPayload,
     ReviewCommentContext,
     ReviewCommentWebhookPayload,
+    ReviewOutput,
     Scope,
+    Snapshot,
 )
-from pr_review_agent.policy import resolve_policy
+from pr_review_agent.policy import Decision, resolve_policy
 from pr_review_agent.pr_review_graph import (
     GraphRuntime,
     PRReviewGraphState,
@@ -50,11 +53,14 @@ class AppContext:
         task_store: TaskResultStore | None = None,
         finding_store: FindingStore | None = None,
         checkpointer: Any = None,
+        pydantic_ai_model: Any = None,
     ) -> None:
         self.settings = settings or get_settings()
         self.logger = configure_logging(self.settings.log_level, self.settings.log_format)
         self.github_client = GitHubClient(self.settings, self.logger)
         self.llm_client = LLMClient(self.settings, self.logger)
+        self.checkpointer = checkpointer
+        self.pydantic_ai_model = pydantic_ai_model
         self.durable_queue_enabled = bool(job_store is not None or self.settings.database_url)
         if job_store is not None:
             self.job_store: JobStore = job_store
@@ -75,18 +81,22 @@ class AppContext:
             job_store=self.job_store if self.durable_queue_enabled else None,
         )
         self.graph_runtime = GraphRuntime()
+        self.rebuild_graph()
+
+    def rebuild_graph(self) -> None:
         self.pr_review_graph = build_pr_review_graph(
             self.settings,
             self.github_client,
             self.llm_client,
             self.logger,
-            checkpointer=checkpointer,
+            checkpointer=self.checkpointer,
             task_store=self.task_store,
             publication_store=self.publication_store,
             finding_store=self.finding_store,
             publisher=self.publisher,
             runtime=self.graph_runtime,
             job_store=self.job_store if self.durable_queue_enabled else None,
+            pydantic_ai_model=self.pydantic_ai_model,
         )
 
     async def close(self) -> None:
@@ -148,6 +158,104 @@ class AppContext:
         finally:
             self.graph_runtime.clear_run(run_id)
 
+    async def execute_rerun_lease(self, lease: Lease) -> RunResult:
+        raw_issue = lease.payload_ref.get("issue_comment_payload")
+        if raw_issue:
+            payload = IssueCommentWebhookPayload.model_validate(raw_issue)
+            command_text = str(lease.payload_ref.get("prompt") or "")
+            ok = await self.run_issue_comment_rerun(
+                payload,
+                lease.run_id,
+                command_text,
+                lease=lease,
+            )
+            return RunResult(status="succeeded" if ok else "retry", error_code="" if ok else "rerun_failed")
+        return await self.execute_review_lease(lease)
+
+    async def run_issue_comment_rerun(
+        self,
+        payload: IssueCommentWebhookPayload,
+        run_id: str,
+        command_text: str,
+        *,
+        lease: Lease | None = None,
+    ) -> bool:
+        owner = payload.repository.owner.login
+        repo = payload.repository.name
+        pr_number = payload.issue.number
+        installation_id = payload.installation.id
+
+        try:
+            if payload.comment.user.type == "Bot":
+                return True
+
+            installation_token = await self.github_client.get_installation_token(installation_id)
+            pr_context = await self.github_client.get_pull_request(
+                owner,
+                repo,
+                pr_number,
+                installation_token,
+            )
+            synthetic_pr_payload = PullRequestWebhookPayload.model_validate(
+                {
+                    "action": "synchronize",
+                    "pull_request": {
+                        "number": pr_context.number,
+                        "title": pr_context.title,
+                        "body": pr_context.body,
+                        "html_url": pr_context.html_url,
+                        "head": {"sha": pr_context.head_sha, "ref": pr_context.head_ref},
+                        "base": {"sha": pr_context.base_sha, "ref": pr_context.base_ref}
+                        if pr_context.base_sha
+                        else None,
+                    },
+                    "repository": payload.repository.model_dump(),
+                    "installation": payload.installation.model_dump(),
+                }
+            )
+            state = initial_state_from_payload(
+                synthetic_pr_payload,
+                run_id,
+                run_id=run_id,
+                force_full_review=True,
+            )
+            if lease is not None:
+                self.graph_runtime.leases[run_id] = lease
+            await self.pr_review_graph.ainvoke(
+                state,
+                config={"configurable": {"thread_id": run_id}},
+            )
+            review: ReviewOutput | None = self.graph_runtime.reviews.get(run_id)
+            effective_settings = self.graph_runtime.effective_settings.get(run_id) or self.settings
+            review_service = self.create_review_service(effective_settings)
+            reply = await review_service.answer_pull_request_comment(command_text, pr_context, review)
+            if effective_settings.publication_mode not in ("off", "shadow"):
+                await self.github_client.post_issue_comment(
+                    owner,
+                    repo,
+                    pr_number,
+                    reply,
+                    installation_token,
+                )
+            self.logger.info(
+                "Posted staff review reply owner=%s repo=%s pr=%s reran_review=%s",
+                owner,
+                repo,
+                pr_number,
+                review is not None,
+            )
+            return True
+        except Exception:
+            self.logger.exception(
+                "Failed processing issue comment owner=%s repo=%s pr=%s",
+                owner,
+                repo,
+                pr_number,
+            )
+            return False
+        finally:
+            self.graph_runtime.clear_run(run_id)
+
     async def execute_answer_lease(self, lease: Lease) -> RunResult:
         raw_payload = lease.payload_ref.get("comment_payload")
         if not raw_payload:
@@ -201,9 +309,33 @@ class AppContext:
         )
         if effective_settings.publication_mode not in ("off", "shadow"):
             target_id = payload.comment.in_reply_to_id or payload.comment.id
-            await self.github_client.reply_to_review_comment(
-                owner, repo, pr_number, target_id, reply, installation_token
+            snapshot = Snapshot(
+                scope=Scope(
+                    installation_id=payload.installation.id,
+                    repository_id=f"{owner}/{repo}",
+                    pr_number=pr_number,
+                ),
+                base_sha=pr_context.base_sha,
+                merge_base_sha=pr_context.merge_base_sha or pr_context.base_sha,
+                head_sha=pr_context.head_sha,
             )
+            receipt = await self.publisher.publish(
+                lease.run_id,
+                Decision(coverage="complete", recommendation="no_findings", github_event="COMMENT"),
+                review=ReviewOutput(event="COMMENT", body="", comments=[], analyses=[]),
+                owner=owner,
+                repo=repo,
+                snapshot=snapshot,
+                installation_token=installation_token,
+                publication_mode=effective_settings.publication_mode,
+                lease=lease,
+                kind="reply",
+                target_key=f"comment:{target_id}",
+                reply_body=reply,
+                in_reply_to=target_id,
+            )
+            if receipt.state == "ambiguous":
+                return RunResult(status="failed", error_code="ambiguous_reply_publication")
         return RunResult(status="succeeded")
 
     async def resolve_effective_settings(

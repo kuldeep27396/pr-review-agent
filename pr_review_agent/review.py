@@ -610,7 +610,11 @@ Write:
         overflow_issues: list[tuple[str, ReviewIssue]],
         comments: list[ReviewComment],
         manifest: ReviewManifest | None = None,
+        carried_findings: list[Any] | None = None,
+        resolved_findings: list[Any] | None = None,
     ) -> str:
+        carried = carried_findings or []
+        resolved = resolved_findings or []
         completed = [a for a in analyses if not a.skipped and not a.errored]
         failed = [a for a in analyses if a.errored]
         skipped = [a for a in analyses if a.skipped]
@@ -630,6 +634,8 @@ Write:
             ("Files deferred", str(len(deferred_paths))),
             ("Missing patches", str(len(missing_patch_paths))),
             ("Issues found", str(issue_count)),
+            ("Carried findings", str(len(carried))),
+            ("Resolved findings", str(len(resolved))),
             ("Inline comments", str(len(comments))),
             ("Additional issues", str(len(overflow_issues))),
         ]
@@ -679,6 +685,20 @@ Write:
                         lines.append(
                             f"| `{mf.path}` | {mf.status.upper()} | 0 | {self._sanitize_table_text(mf.reason or mf.status)} |"
                         )
+
+        if carried:
+            lines.extend(["", "### Carried Findings", ""])
+            for finding in carried:
+                lines.append(
+                    f"- `{finding.primary_path}:{finding.display_line}` [{finding.status}/{finding.severity}] {finding.root_cause}"
+                )
+
+        if resolved:
+            lines.extend(["", "### Resolved Findings", ""])
+            for finding in resolved:
+                lines.append(
+                    f"- `{finding.primary_path}:{finding.display_line}` [resolved] {finding.root_cause} ({finding.resolution_evidence})"
+                )
 
         risk_lines = self._build_risk_lines(completed, overflow_issues)
         if risk_lines:

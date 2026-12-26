@@ -11,7 +11,14 @@ from typing import Any, Literal, Protocol
 from pydantic import BaseModel, ConfigDict, Field
 
 from pr_review_agent.jobs import JobStore, Lease
-from pr_review_agent.models import GitHubReviewRecord, PullRequestContext, ReviewOutput, Scope, Snapshot
+from pr_review_agent.models import (
+    GitHubReviewComment,
+    GitHubReviewRecord,
+    PullRequestContext,
+    ReviewOutput,
+    Scope,
+    Snapshot,
+)
 from pr_review_agent.policy import Decision, PublicationMode, enforce_publication_mode
 
 PublicationKind = Literal["review", "reply"]
@@ -64,6 +71,49 @@ class InMemoryTaskResultStore:
                 for (rid, task_id), res in self._rows.items()
                 if rid == run_id
             }
+
+
+class PostgresTaskResultStore:
+    def __init__(self, pool: Any) -> None:
+        self._pool = pool
+
+    async def put(self, result: StoredTaskResult) -> None:
+        async with self._pool.connection() as conn:
+            async with conn.transaction():
+                await conn.execute(
+                    """
+                    INSERT INTO review_task_results (run_id, task_id, status, result_summary, updated_at)
+                    VALUES (%s, %s, %s, %s::jsonb, NOW())
+                    ON CONFLICT (run_id, task_id)
+                    DO UPDATE SET
+                        status = EXCLUDED.status,
+                        result_summary = EXCLUDED.result_summary,
+                        updated_at = NOW()
+                    """,
+                    (result.run_id, result.task_id, result.status, json.dumps(result.result_summary)),
+                )
+
+    async def get_all(self, run_id: str) -> dict[str, StoredTaskResult]:
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(
+                """
+                SELECT run_id, task_id, status, result_summary
+                FROM review_task_results
+                WHERE run_id = %s
+                """,
+                (run_id,),
+            )
+            rows = await cur.fetchall()
+            out: dict[str, StoredTaskResult] = {}
+            for row in rows:
+                summary = row[3] if isinstance(row[3], dict) else json.loads(row[3] or "{}")
+                out[row[1]] = StoredTaskResult(
+                    run_id=row[0],
+                    task_id=row[1],
+                    status=row[2],
+                    result_summary=summary,
+                )
+            return out
 
 
 class PublicationIntent(BaseModel):
@@ -300,6 +350,32 @@ def find_matching_remote_review(
     return "matched", remote_id
 
 
+def find_matching_remote_reply(
+    comments: list[GitHubReviewComment],
+    *,
+    operation_id: str,
+    in_reply_to: int,
+    expected_bot_login: str | None = None,
+) -> tuple[Literal["none", "matched", "ambiguous"], str | None]:
+    matches: list[GitHubReviewComment] = []
+    for comment in comments:
+        if extract_operation_marker(comment.body or "") != operation_id:
+            continue
+        if comment.user is None or comment.user.type != "Bot":
+            continue
+        if expected_bot_login and comment.user.login.lower() != expected_bot_login.lower():
+            continue
+        if comment.in_reply_to_id is not None and comment.in_reply_to_id != in_reply_to:
+            continue
+        matches.append(comment)
+
+    if not matches:
+        return "none", None
+    if len(matches) > 1:
+        return "ambiguous", None
+    return "matched", str(matches[0].id)
+
+
 class Publisher:
     def __init__(
         self,
@@ -480,6 +556,41 @@ class Publisher:
                     intended_commit_sha=snapshot.head_sha,
                     reason="ambiguous remote review matches; held for operator reconciliation",
                 )
+        elif kind == "reply" and hasattr(self.github_client, "list_review_comments"):
+            existing_comments = await self.github_client.list_review_comments(
+                owner, repo, snapshot.scope.pr_number, installation_token
+            )
+            if isinstance(existing_comments, list):
+                match_status, remote_id = find_matching_remote_reply(
+                    existing_comments,
+                    operation_id=intent.operation_id,
+                    in_reply_to=in_reply_to or 0,
+                    expected_bot_login=self.expected_bot_login,
+                )
+                if match_status == "matched":
+                    await self.store.update_state(intent.operation_id, "published", remote_id=remote_id)
+                    return PublicationReceipt(
+                        operation_id=intent.operation_id,
+                        run_id=run_id,
+                        kind=kind,
+                        target_key=target_key,
+                        state="published",
+                        remote_id=remote_id,
+                        intended_commit_sha=snapshot.head_sha,
+                        reconciled=True,
+                        reason="reconciled existing remote reply",
+                    )
+                if match_status == "ambiguous":
+                    await self.store.update_state(intent.operation_id, "ambiguous", error_code="ambiguous_remote_reply")
+                    return PublicationReceipt(
+                        operation_id=intent.operation_id,
+                        run_id=run_id,
+                        kind=kind,
+                        target_key=target_key,
+                        state="ambiguous",
+                        intended_commit_sha=snapshot.head_sha,
+                        reason="ambiguous remote reply matches; held for operator reconciliation",
+                    )
 
         await self.store.update_state(intent.operation_id, "publishing")
         try:
@@ -497,7 +608,7 @@ class Publisher:
                 remote_id_str = str(remote_id) if remote_id is not None else f"op:{intent.operation_id}"
             else:
                 body_with_marker = f"{operation_marker(intent.operation_id)}\n{reply_body or ''}"
-                await self.github_client.reply_to_review_comment(
+                reply_id = await self.github_client.reply_to_review_comment(
                     owner,
                     repo,
                     snapshot.scope.pr_number,
@@ -505,9 +616,9 @@ class Publisher:
                     body_with_marker,
                     installation_token,
                 )
-                remote_id_str = f"reply:{intent.operation_id}"
+                remote_id_str = str(reply_id) if isinstance(reply_id, int) else f"reply:{intent.operation_id}"
         except Exception as exc:
-            # Lost response reconciliation for review writes.
+            # Lost response reconciliation for review AND reply writes.
             if kind == "review":
                 try:
                     post_error_reviews = await self.github_client.list_reviews(
@@ -532,6 +643,33 @@ class Publisher:
                             reconciled=True,
                             reason="reconciled remote review after lost response",
                         )
+                except Exception:
+                    pass
+            elif kind == "reply" and hasattr(self.github_client, "list_review_comments"):
+                try:
+                    post_error_comments = await self.github_client.list_review_comments(
+                        owner, repo, snapshot.scope.pr_number, installation_token
+                    )
+                    if isinstance(post_error_comments, list):
+                        match_status, found_id = find_matching_remote_reply(
+                            post_error_comments,
+                            operation_id=intent.operation_id,
+                            in_reply_to=in_reply_to or 0,
+                            expected_bot_login=self.expected_bot_login,
+                        )
+                        if match_status == "matched":
+                            await self.store.update_state(intent.operation_id, "published", remote_id=found_id)
+                            return PublicationReceipt(
+                                operation_id=intent.operation_id,
+                                run_id=run_id,
+                                kind=kind,
+                                target_key=target_key,
+                                state="published",
+                                remote_id=found_id,
+                                intended_commit_sha=snapshot.head_sha,
+                                reconciled=True,
+                                reason="reconciled remote reply after lost response",
+                            )
                 except Exception:
                     pass
             await self.store.update_state(

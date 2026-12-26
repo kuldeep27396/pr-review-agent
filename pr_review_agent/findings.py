@@ -168,11 +168,13 @@ def reconcile(
     *,
     removed_paths: set[str] | None = None,
     renamed_map: dict[str, str] | None = None,
+    resolved_fingerprints: set[str] | None = None,
 ) -> Reconciliation:
     """Reconcile prior PR findings with new task outcomes across commits."""
     now = datetime.now(timezone.utc)
     removed = removed_paths or set()
     renames = renamed_map or {}
+    explicitly_resolved = resolved_fingerprints or set()
     reverse_renames = {new_p: old_p for old_p, new_p in renames.items()}
     scope = snapshot.scope
     repo_id = str(scope.repository_id)
@@ -313,13 +315,23 @@ def reconcile(
             continue
 
         if current_path in completed_paths:
-            prev.status = "resolved"
-            prev.resolved_sha = snapshot.head_sha
-            prev.resolution_evidence = "checked_current_implementation"
+            if fp in explicitly_resolved:
+                prev.status = "resolved"
+                prev.resolved_sha = snapshot.head_sha
+                prev.resolution_evidence = "checked_current_implementation"
+                prev.updated_at = now
+                updated_findings.append(prev)
+                resolved_findings.append(prev)
+                _emit(prev, "resolved", "explicitly verified resolved in current implementation")
+                continue
+            # Never close a prior finding purely from omission on a completed task.
+            prev.status = "needs_verification"
             prev.updated_at = now
+            suppress_inline.add(fp)
             updated_findings.append(prev)
-            resolved_findings.append(prev)
-            _emit(prev, "resolved", "no longer present after checking current implementation")
+            carried_findings.append(prev)
+            verification_requests.append(prev.finding_id)
+            _emit(prev, "needs_verification", "prior finding omitted without explicit fix evidence")
             continue
 
         # Unrelated change (e.g., R06 commit B modified b.py while defect is in a.py):
@@ -404,3 +416,228 @@ class InMemoryFindingStore:
         async with self._lock:
             skey = self._skey(scope)
             return [e.model_copy(deep=True) for e in self._events.get((*skey, finding_id), [])]
+
+
+class PostgresFindingStore:
+    def __init__(self, pool: Any) -> None:
+        self._pool = pool
+
+    async def list_findings(self, scope: Scope) -> list[StoredFinding]:
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(
+                """
+                SELECT finding_id, installation_id, repository_id, pr_number, fingerprint,
+                       category, severity, canonical_symbol, root_cause, primary_path,
+                       display_line, evidence_anchors, status, verified, first_seen_sha,
+                       last_seen_sha, resolved_sha, resolution_evidence, dismissed_by,
+                       dismissal_reason, thread_root_id, created_at, updated_at
+                FROM findings
+                WHERE installation_id = %s AND repository_id = %s AND pr_number = %s
+                """,
+                (scope.installation_id, str(scope.repository_id), scope.pr_number),
+            )
+            rows = await cur.fetchall()
+            out: list[StoredFinding] = []
+            for row in rows:
+                anchors = row[11] if isinstance(row[11], list) else json.loads(row[11] or "[]")
+                out.append(
+                    StoredFinding(
+                        finding_id=row[0],
+                        installation_id=row[1],
+                        repository_id=row[2],
+                        pr_number=row[3],
+                        fingerprint=row[4],
+                        category=row[5],
+                        severity=row[6],
+                        canonical_symbol=row[7],
+                        root_cause=row[8],
+                        primary_path=row[9],
+                        display_line=row[10],
+                        evidence_anchors=anchors,
+                        status=row[12],
+                        verified=bool(row[13]),
+                        first_seen_sha=row[14],
+                        last_seen_sha=row[15],
+                        resolved_sha=row[16],
+                        resolution_evidence=row[17],
+                        dismissed_by=row[18],
+                        dismissal_reason=row[19],
+                        thread_root_id=row[20],
+                        created_at=row[21],
+                        updated_at=row[22],
+                    )
+                )
+            return out
+
+    async def save_reconciliation(self, scope: Scope, reconciliation: Reconciliation) -> None:
+        async with self._pool.connection() as conn:
+            async with conn.transaction():
+                for f in reconciliation.findings:
+                    await conn.execute(
+                        """
+                        INSERT INTO findings (
+                            finding_id, installation_id, repository_id, pr_number, fingerprint,
+                            category, severity, canonical_symbol, root_cause, primary_path,
+                            display_line, evidence_anchors, status, verified, first_seen_sha,
+                            last_seen_sha, resolved_sha, resolution_evidence, dismissed_by,
+                            dismissal_reason, thread_root_id, created_at, updated_at
+                        )
+                        VALUES (
+                            %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb,
+                            %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                        )
+                        ON CONFLICT (installation_id, repository_id, pr_number, fingerprint)
+                        DO UPDATE SET
+                            primary_path = EXCLUDED.primary_path,
+                            display_line = EXCLUDED.display_line,
+                            status = EXCLUDED.status,
+                            verified = EXCLUDED.verified,
+                            last_seen_sha = EXCLUDED.last_seen_sha,
+                            resolved_sha = EXCLUDED.resolved_sha,
+                            resolution_evidence = EXCLUDED.resolution_evidence,
+                            dismissed_by = EXCLUDED.dismissed_by,
+                            dismissal_reason = EXCLUDED.dismissal_reason,
+                            updated_at = EXCLUDED.updated_at
+                        """,
+                        (
+                            f.finding_id,
+                            f.installation_id,
+                            f.repository_id,
+                            f.pr_number,
+                            f.fingerprint,
+                            f.category,
+                            f.severity,
+                            f.canonical_symbol,
+                            f.root_cause,
+                            f.primary_path,
+                            f.display_line,
+                            json.dumps(f.evidence_anchors),
+                            f.status,
+                            f.verified,
+                            f.first_seen_sha,
+                            f.last_seen_sha,
+                            f.resolved_sha,
+                            f.resolution_evidence,
+                            f.dismissed_by,
+                            f.dismissal_reason,
+                            f.thread_root_id,
+                            f.created_at,
+                            f.updated_at,
+                        ),
+                    )
+                for evt in reconciliation.events:
+                    await conn.execute(
+                        """
+                        INSERT INTO finding_events (
+                            event_id, finding_id, installation_id, repository_id, pr_number,
+                            event_type, actor, reason, commit_sha, details, created_at
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s)
+                        ON CONFLICT (event_id) DO NOTHING
+                        """,
+                        (
+                            evt.event_id,
+                            evt.finding_id,
+                            evt.installation_id,
+                            evt.repository_id,
+                            evt.pr_number,
+                            evt.event_type,
+                            evt.actor,
+                            evt.reason,
+                            evt.commit_sha,
+                            json.dumps(evt.details),
+                            evt.created_at,
+                        ),
+                    )
+
+    async def dismiss_finding(self, scope: Scope, finding_id: str, actor: str, reason: str) -> StoredFinding | None:
+        async with self._pool.connection() as conn:
+            async with conn.transaction():
+                cur = await conn.execute(
+                    """
+                    UPDATE findings
+                    SET status = 'dismissed',
+                        dismissed_by = %s,
+                        dismissal_reason = %s,
+                        updated_at = NOW()
+                    WHERE installation_id = %s AND repository_id = %s AND pr_number = %s AND finding_id = %s
+                    RETURNING finding_id, installation_id, repository_id, pr_number, fingerprint,
+                              category, severity, canonical_symbol, root_cause, primary_path,
+                              display_line, evidence_anchors, status, verified, first_seen_sha,
+                              last_seen_sha, resolved_sha, resolution_evidence, dismissed_by,
+                              dismissal_reason, thread_root_id, created_at, updated_at
+                    """,
+                    (actor, reason, scope.installation_id, str(scope.repository_id), scope.pr_number, finding_id),
+                )
+                row = await cur.fetchone()
+                if row is None:
+                    return None
+                await conn.execute(
+                    """
+                    INSERT INTO finding_events (
+                        event_id, finding_id, installation_id, repository_id, pr_number,
+                        event_type, actor, reason, commit_sha, details
+                    )
+                    VALUES (%s, %s, %s, %s, %s, 'dismissed', %s, %s, '', '{}'::jsonb)
+                    """,
+                    (uuid.uuid4().hex, finding_id, scope.installation_id, str(scope.repository_id), scope.pr_number, actor, reason),
+                )
+                anchors = row[11] if isinstance(row[11], list) else json.loads(row[11] or "[]")
+                return StoredFinding(
+                    finding_id=row[0],
+                    installation_id=row[1],
+                    repository_id=row[2],
+                    pr_number=row[3],
+                    fingerprint=row[4],
+                    category=row[5],
+                    severity=row[6],
+                    canonical_symbol=row[7],
+                    root_cause=row[8],
+                    primary_path=row[9],
+                    display_line=row[10],
+                    evidence_anchors=anchors,
+                    status=row[12],
+                    verified=bool(row[13]),
+                    first_seen_sha=row[14],
+                    last_seen_sha=row[15],
+                    resolved_sha=row[16],
+                    resolution_evidence=row[17],
+                    dismissed_by=row[18],
+                    dismissal_reason=row[19],
+                    thread_root_id=row[20],
+                    created_at=row[21],
+                    updated_at=row[22],
+                )
+
+    async def list_events(self, scope: Scope, finding_id: str) -> list[FindingEvent]:
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(
+                """
+                SELECT event_id, finding_id, installation_id, repository_id, pr_number,
+                       event_type, actor, reason, commit_sha, details, created_at
+                FROM finding_events
+                WHERE installation_id = %s AND repository_id = %s AND pr_number = %s AND finding_id = %s
+                ORDER BY created_at ASC
+                """,
+                (scope.installation_id, str(scope.repository_id), scope.pr_number, finding_id),
+            )
+            rows = await cur.fetchall()
+            out: list[FindingEvent] = []
+            for row in rows:
+                details = row[9] if isinstance(row[9], dict) else json.loads(row[9] or "{}")
+                out.append(
+                    FindingEvent(
+                        event_id=row[0],
+                        finding_id=row[1],
+                        installation_id=row[2],
+                        repository_id=row[3],
+                        pr_number=row[4],
+                        event_type=row[5],
+                        actor=row[6],
+                        reason=row[7],
+                        commit_sha=row[8],
+                        details=details,
+                        created_at=row[10],
+                    )
+                )
+            return out

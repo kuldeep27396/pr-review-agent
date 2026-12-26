@@ -86,8 +86,10 @@ class ReviewWorker:
     async def _execute_lease(self, lease: Lease) -> RunResult:
         if not await self.context.job_store.is_latest_generation(lease.run_id):
             return RunResult(status="superseded", error_code="stale_generation")
-        if lease.trigger_type in {"review", "rerun"}:
+        if lease.trigger_type == "review":
             return await self.context.execute_review_lease(lease)
+        if lease.trigger_type == "rerun":
+            return await self.context.execute_rerun_lease(lease)
         if lease.trigger_type == "answer":
             return await self.context.execute_answer_lease(lease)
         return RunResult(status="failed", error_code="unsupported_trigger")
@@ -110,15 +112,36 @@ async def _amain() -> None:
     settings = get_settings()
     if not settings.database_url:
         raise RuntimeError("DATABASE_URL is required to run pr_review_agent.worker")
+    from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+    from psycopg.rows import dict_row
+    from psycopg_pool import AsyncConnectionPool
+
+    from pr_review_agent.findings import PostgresFindingStore
     from pr_review_agent.jobs import PostgresJobStore
-    from pr_review_agent.publication import PostgresPublicationStore
+    from pr_review_agent.publication import PostgresPublicationStore, PostgresTaskResultStore
 
     ctx = AppContext(settings)
+    checkpoint_pool: AsyncConnectionPool | None = None
     if isinstance(ctx.job_store, PostgresJobStore):
         await ctx.job_store.open()
-        pg_pub_store = PostgresPublicationStore(ctx.job_store._pool)
+        pool = ctx.job_store._pool
+        pg_pub_store = PostgresPublicationStore(pool)
         ctx.publication_store = pg_pub_store
         ctx.publisher.store = pg_pub_store
+        ctx.task_store = PostgresTaskResultStore(pool)
+        ctx.finding_store = PostgresFindingStore(pool)
+        checkpoint_pool = AsyncConnectionPool(
+            settings.database_url,
+            open=False,
+            min_size=1,
+            max_size=5,
+            kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
+        )
+        await checkpoint_pool.open()
+        checkpointer = AsyncPostgresSaver(checkpoint_pool)
+        await checkpointer.setup()
+        ctx.checkpointer = checkpointer
+        ctx.rebuild_graph()
     worker = ReviewWorker(
         ctx,
         lease_seconds=settings.worker_lease_seconds,
@@ -131,7 +154,11 @@ async def _amain() -> None:
             loop.add_signal_handler(sig, worker.stop)
         except NotImplementedError:
             pass
-    await worker.run_forever()
+    try:
+        await worker.run_forever()
+    finally:
+        if checkpoint_pool is not None:
+            await checkpoint_pool.close()
 
 
 def main() -> None:

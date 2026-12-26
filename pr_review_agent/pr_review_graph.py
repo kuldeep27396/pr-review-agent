@@ -19,8 +19,10 @@ from pr_review_agent.llm import LLMClient
 from pr_review_agent.models import (
     AppBaseModel,
     ChangedFile,
+    FileReview,
     PullRequestContext,
     PullRequestWebhookPayload,
+    ReviewIssue,
     ReviewOutput,
     Scope,
     Snapshot,
@@ -157,6 +159,7 @@ def build_pr_review_graph(
     runtime: GraphRuntime | None = None,
     job_store: Any = None,
     finding_store: FindingStore | None = None,
+    pydantic_ai_model: Any = None,
 ):
     rt = runtime or GraphRuntime()
     tasks = task_store or InMemoryTaskResultStore()
@@ -336,57 +339,250 @@ def build_pr_review_graph(
         manifest_ref = f"manifest:{run_id}:{pr_context.head_sha}"
         return {"manifest_ref": manifest_ref, "task_ids": task_ids}
 
+    def _resolve_pydantic_ai_model(effective_settings: Settings) -> Any:
+        if pydantic_ai_model is not None:
+            return pydantic_ai_model
+        return f"{effective_settings.llm_provider}:{effective_settings.review_model}"
+
+    async def _run_pydantic_ai_engine(
+        *,
+        run_id: str,
+        scope: Scope,
+        snapshot: Snapshot,
+        effective_settings: Settings,
+        files: list[ChangedFile],
+        manifest: ReviewManifest | None,
+    ) -> tuple[ReviewOutput, list[TaskOutcome], list[str], list[str], bool]:
+        from pr_review_agent.agents.cross_file import investigate_cross_file
+        from pr_review_agent.agents.functional import investigate
+        from pr_review_agent.agents.testing import investigate_tests
+        from pr_review_agent.agents.verifier import verify
+        from pr_review_agent.harness import ReviewDeps, SharedRunBudget
+        from pr_review_agent.impact import Impact, detect_changed_symbols, plan_context
+        from pr_review_agent.planning import (
+            build_specialist_graph,
+            evaluate_task_completeness,
+            plan as plan_tasks,
+            select_pilot_budget,
+        )
+        from pr_review_agent.policy import ReviewFacts, decide
+        from pr_review_agent.source import ScopedSourceReader
+        from pr_review_agent.verification import rank, render_concise_review
+
+        head_map = {f.path: f.content for f in files if f.content}
+        base_map = {f.path: f.base_content for f in files if f.base_content}
+        rev_maps: dict[str, dict[str, str]] = {}
+        if snapshot.head_sha:
+            rev_maps[snapshot.head_sha] = head_map
+        base_rev = snapshot.merge_base_sha or snapshot.base_sha
+        if base_rev:
+            rev_maps[base_rev] = base_map
+
+        reader = ScopedSourceReader(snapshot, rev_maps, exclude_patterns=effective_settings.exclude_patterns)
+        all_changed = []
+        all_removed = []
+        has_iface = False
+        for f in files:
+            changed, removed, iface = detect_changed_symbols(f.path, f.base_content or None, f.content or None)
+            all_changed.extend(changed)
+            all_removed.extend(removed)
+            has_iface = has_iface or iface
+
+        ctx_bundle = plan_context(snapshot, all_changed + all_removed, reader=reader)
+        impact = Impact(
+            changed_symbols=all_changed,
+            removed_symbols=all_removed,
+            affected_caller_paths=sorted({r.path for r in ctx_bundle.evidence_refs if r.path not in head_map}),
+            related_test_paths=sorted({s.evidence_ref.path for s in ctx_bundle.slices if s.relationship == "related_test"}),
+            has_interface_change=has_iface,
+            has_return_change=has_iface,
+            has_test_changes=ctx_bundle.has_test_changes,
+        )
+        budget_cfg = select_pilot_budget(len(files))
+        shared_budget = SharedRunBudget(
+            max_model_attempts=budget_cfg.max_model_attempts,
+            max_tool_attempts=budget_cfg.max_tool_attempts,
+            reserved_for_verification=budget_cfg.reserved_for_verification,
+        )
+        pinned_sources: dict[tuple[str, str], str] = {}
+        for f in files:
+            if snapshot.head_sha and f.content:
+                pinned_sources[(snapshot.head_sha, f.path)] = f.content
+            if base_rev and f.base_content:
+                pinned_sources[(base_rev, f.path)] = f.base_content
+
+        allowed_providers = (
+            (effective_settings.llm_provider,) + tuple(effective_settings.allowed_fallback_providers)
+        )
+        deps = ReviewDeps(
+            scope=scope,
+            snapshot=snapshot,
+            budget=shared_budget,
+            allowed_providers=allowed_providers,
+            pinned_sources=pinned_sources,
+        )
+        model = _resolve_pydantic_ai_model(effective_settings)
+        effective_manifest = manifest
+        if effective_manifest is None:
+            from pr_review_agent.diff import build_manifest
+            from pr_review_agent.models import GitHubChangedFile
+
+            effective_manifest = build_manifest(
+                snapshot,
+                [
+                    GitHubChangedFile(
+                        filename=f.path,
+                        status=f.status,
+                        additions=f.additions,
+                        deletions=f.deletions,
+                        changes=f.additions + f.deletions,
+                        patch=f.patch,
+                    )
+                    for f in files
+                ],
+                effective_settings,
+            )
+
+        planned_tasks = plan_tasks(effective_manifest, impact, budget_cfg, run_id=run_id)
+        file_lookup = {f.path: f for f in files}
+        for task in planned_tasks:
+            cf = file_lookup.get(task.path)
+            if cf is not None:
+                task.source_excerpt = cf.content[: effective_settings.max_file_context_chars]
+                task.base_excerpt = cf.base_content[: effective_settings.max_file_context_chars]
+
+        async def _run_task(task):
+            if task.role == "cross_file":
+                return await investigate_cross_file(task, deps, model=model)
+            if task.role == "testing":
+                return await investigate_tests(task, deps, model=model)
+            return await investigate(task, deps, model=model, provider_name=effective_settings.llm_provider)
+
+        spec_graph = build_specialist_graph(_run_task)
+        out = await spec_graph.ainvoke({"tasks": planned_tasks, "results": []})
+        task_results = out["results"]
+        all_required_ok, missing_req, _ = evaluate_task_completeness(planned_tasks, task_results)
+
+        verified_findings = []
+        verifier_failed = False
+        for tr in task_results:
+            if tr.status != "completed":
+                continue
+            for cand in tr.candidates:
+                vf = await verify(cand, ctx_bundle, deps=deps, model=model)
+                verified_findings.append(vf)
+                if vf.verifier_failed:
+                    verifier_failed = True
+
+        patches_by_path = {f.path: f.patch for f in files}
+        pub_plan = rank(verified_findings, effective_settings.max_comments_per_review, patches_by_path=patches_by_path)
+
+        analyses: list[FileReview] = []
+        completed_ids: list[str] = []
+        failed_ids: list[str] = []
+        outcomes: list[TaskOutcome] = []
+        result_by_path: dict[str, list[Any]] = {}
+        for tr in task_results:
+            path = tr.task_id.split(":", 2)[1] if ":" in tr.task_id else tr.task_id
+            result_by_path.setdefault(path, []).append(tr)
+
+        for f in files:
+            path_results = result_by_path.get(f.path, [])
+            errored = any(r.status == "failed" for r in path_results) or (not path_results)
+            if manifest is not None:
+                manifest.mark_file_hunks(f.path, "failed" if errored else "reviewed")
+            path_vfs = [vf for vf in pub_plan.summary_actionable if vf.path == f.path]
+            issues = [
+                ReviewIssue(
+                    line=vf.line,
+                    type=vf.candidate.category if vf.candidate.category in {"bug", "security", "performance", "maintainability", "best-practice"} else "bug",
+                    severity=vf.candidate.severity,
+                    message=vf.candidate.actual or vf.candidate.impact or vf.reason,
+                    suggestion=vf.candidate.suggested_fix,
+                )
+                for vf in path_vfs
+            ]
+            fr = FileReview(
+                path=f.path,
+                assessment="COMMENT" if (errored or issues) else "APPROVE",
+                summary=f"Analyzed by pydantic_ai engine ({len(issues)} verified issue(s))." if not errored else "Task failed under pydantic_ai engine.",
+                issues=issues,
+                patch=f.patch,
+                errored=errored,
+                error_reason="agent_task_failed" if errored else "",
+            )
+            analyses.append(fr)
+            tid = f"file:{f.path}"
+            if errored:
+                failed_ids.append(tid)
+            else:
+                completed_ids.append(tid)
+            outcomes.append(
+                TaskOutcome(
+                    task_id=tid,
+                    path=f.path,
+                    status="failed" if errored else "completed",
+                    candidates=[
+                        FindingCandidate(
+                            category=vf.candidate.category,
+                            severity=vf.candidate.severity,
+                            canonical_symbol=vf.candidate.affected_symbol,
+                            root_cause=vf.candidate.actual or vf.candidate.impact or vf.reason,
+                            primary_path=vf.path,
+                            display_line=vf.line,
+                            evidence_anchors=[r.path for r in vf.candidate.evidence_refs],
+                            verified=(vf.status == "confirmed"),
+                            message=vf.candidate.actual or vf.candidate.impact or vf.reason,
+                        )
+                        for vf in path_vfs
+                    ],
+                )
+            )
+
+        decision = decide(
+            ReviewFacts(
+                eligible_count=len(files) + len(effective_manifest.deferred_paths()),
+                completed_count=len(completed_ids),
+                failed_count=len(failed_ids) + (0 if all_required_ok else len(missing_req)) + (1 if verifier_failed else 0),
+                coverage_override=effective_manifest.coverage_status(),
+                has_verified_blocking_finding=bool(pub_plan.summary_blockers),
+                has_open_finding=bool(pub_plan.summary_actionable),
+                publication_mode=effective_settings.publication_mode,
+                post_review_summary=effective_settings.post_review_summary,
+                allow_blocking=effective_settings.publication_mode in {"blocking", "approval"},
+                allow_auto_approve=effective_settings.publication_mode == "approval",
+            )
+        )
+        limitations = []
+        if missing_req:
+            limitations.append(f"Missing required tasks: {', '.join(missing_req)}")
+        if verifier_failed:
+            limitations.append("One or more verification checks failed.")
+        body = render_concise_review(
+            recommendation=decision.recommendation,
+            coverage=decision.coverage,
+            plan=pub_plan,
+            limitations=limitations,
+        )
+        review = ReviewOutput(
+            event=decision.github_event,
+            body=body,
+            comments=pub_plan.inline_comments,
+            analyses=analyses,
+            coverage=decision.coverage,
+            recommendation=decision.recommendation,
+            reasons=decision.reasons,
+            deferred_paths=effective_manifest.deferred_paths(),
+            missing_patch_paths=effective_manifest.missing_patch_paths(),
+        )
+        return review, outcomes, completed_ids, failed_ids, (not all_required_ok or verifier_failed)
+
     async def generate_review(state: PRReviewGraphState) -> dict[str, Any]:
         run_id = _run_key(state)
         effective_settings = rt.effective_settings[run_id]
         pr_context = rt.pr_contexts[run_id]
         manifest = rt.manifests.get(run_id)
         files = rt.files.get(run_id, [])
-
-        # Resume awareness: load already completed task results for this run_id.
-        prior_results = await tasks.get_all(run_id)
-        review_service = ReviewService(effective_settings, llm_client, logger)
-        pending_files = [f for f in files if f"file:{f.path}" not in prior_results or prior_results[f"file:{f.path}"].status != "completed"]
-
-        review = await review_service.review_pull_request(
-            pending_files if pending_files or not files else [],
-            pr_context,
-            manifest=manifest,
-        )
-        if review is None:
-            logger.info("No review generated for %s/%s#%s", state.owner, state.repo, state.pr_number)
-            return {"skip_processing": True, "skip_reason": "no review generated"}
-
-        completed_ids: list[str] = []
-        failed_ids: list[str] = []
-        for analysis in review.analyses:
-            tid = f"file:{analysis.path}"
-            if analysis.errored:
-                status: Literal["completed", "failed", "skipped"] = "failed"
-                failed_ids.append(tid)
-            elif analysis.skipped:
-                status = "skipped"
-            else:
-                status = "completed"
-                completed_ids.append(tid)
-            await tasks.put(
-                StoredTaskResult(
-                    run_id=run_id,
-                    task_id=tid,
-                    status=status,
-                    result_summary={
-                        "assessment": analysis.assessment,
-                        "issue_count": len(analysis.issues),
-                        "error_reason": analysis.error_reason,
-                    },
-                )
-            )
-        # Preserve prior completed tasks on resume.
-        for tid, prior in prior_results.items():
-            if prior.status == "completed" and tid not in completed_ids:
-                completed_ids.append(tid)
-
-        # Reconcile cross-commit PR findings memory.
         scope = Scope(
             installation_id=state.installation_id,
             repository_id=state.repository_id or f"{state.owner}/{state.repo}",
@@ -398,36 +594,227 @@ def build_pr_review_graph(
             merge_base_sha=pr_context.merge_base_sha or pr_context.base_sha or state.base_sha,
             head_sha=pr_context.head_sha or state.head_sha,
         )
+
+        # Resume awareness: load already completed task results for this run_id.
+        prior_results = await tasks.get_all(run_id)
+        review_service = ReviewService(effective_settings, llm_client, logger)
+
+        restored_analyses: list[FileReview] = []
+        pending_files: list[ChangedFile] = []
+        for f in files:
+            tid = f"file:{f.path}"
+            prior = prior_results.get(tid)
+            if prior is not None and prior.status == "completed":
+                summary_data = prior.result_summary
+                raw_issues = summary_data.get("issues", [])
+                restored_issues = [ReviewIssue.model_validate(item) for item in raw_issues] if isinstance(raw_issues, list) else []
+                restored_analyses.append(
+                    FileReview(
+                        path=f.path,
+                        assessment=str(summary_data.get("assessment") or "APPROVE"),
+                        summary=str(summary_data.get("summary") or "Restored from completed task checkpoint."),
+                        issues=restored_issues,
+                        patch=str(summary_data.get("patch") or f.patch),
+                    )
+                )
+                if manifest is not None:
+                    manifest.mark_file_hunks(f.path, "reviewed")
+            else:
+                pending_files.append(f)
+
+        completed_ids: list[str] = []
+        failed_ids: list[str] = []
+        task_outcomes: list[TaskOutcome] = []
+
+        if effective_settings.review_engine == "pydantic_ai":
+            if pending_files or not restored_analyses:
+                review, task_outcomes, new_done, new_failed, _ = await _run_pydantic_ai_engine(
+                    run_id=run_id,
+                    scope=scope,
+                    snapshot=snapshot,
+                    effective_settings=effective_settings,
+                    files=pending_files,
+                    manifest=manifest,
+                )
+                all_analyses = restored_analyses + review.analyses
+                completed_ids = [f"file:{a.path}" for a in restored_analyses] + new_done
+                failed_ids = new_failed
+                review = review.model_copy(update={"analyses": all_analyses})
+            else:
+                from pr_review_agent.policy import ReviewFacts, decide
+
+                all_issues = [i for a in restored_analyses for i in a.issues]
+                dec = decide(
+                    ReviewFacts(
+                        eligible_count=len(restored_analyses),
+                        completed_count=len(restored_analyses),
+                        coverage_override=manifest.coverage_status() if manifest else "complete",
+                        has_open_finding=bool(all_issues),
+                        open_high_or_critical_unverified=any(i.severity in {"high", "critical"} for i in all_issues),
+                        publication_mode=effective_settings.publication_mode,
+                        post_review_summary=effective_settings.post_review_summary,
+                    )
+                )
+                comments, overflow = review_service._build_inline_comments(restored_analyses)
+                body = review_service._compose_structured_summary(
+                    decision=dec,
+                    executive_summary=review_service._fallback_executive_summary(
+                        decision=dec,
+                        completed_analyses=restored_analyses,
+                        failed_analyses=[],
+                        skipped_analyses=[],
+                        overflow_issues=overflow,
+                        comments=comments,
+                        manifest=manifest,
+                    ),
+                    analyses=restored_analyses,
+                    overflow_issues=overflow,
+                    comments=comments,
+                    manifest=manifest,
+                )
+                review = ReviewOutput(
+                    event=dec.github_event,
+                    body=body,
+                    comments=comments,
+                    analyses=restored_analyses,
+                    coverage=dec.coverage,
+                    recommendation=dec.recommendation,
+                    reasons=dec.reasons,
+                )
+                completed_ids = [f"file:{a.path}" for a in restored_analyses]
+        else:
+            if pending_files or not restored_analyses:
+                review = await review_service.review_pull_request(
+                    pending_files,
+                    pr_context,
+                    manifest=manifest,
+                )
+            else:
+                review = None
+
+            if review is None and not restored_analyses:
+                logger.info("No review generated for %s/%s#%s", state.owner, state.repo, state.pr_number)
+                return {"skip_processing": True, "skip_reason": "no review generated"}
+
+            all_analyses = restored_analyses + (review.analyses if review is not None else [])
+            if restored_analyses:
+                from pr_review_agent.policy import ReviewFacts, decide
+
+                completed_a = [a for a in all_analyses if not a.skipped and not a.errored]
+                failed_a = [a for a in all_analyses if a.errored]
+                skipped_a = [a for a in all_analyses if a.skipped]
+                all_issues = [i for a in completed_a for i in a.issues]
+                dec = decide(
+                    ReviewFacts(
+                        eligible_count=len(all_analyses) + (len(manifest.deferred_paths()) if manifest else 0),
+                        completed_count=len(completed_a),
+                        failed_count=len(failed_a),
+                        skipped_required_count=len(skipped_a),
+                        coverage_override=manifest.coverage_status() if manifest else None,
+                        has_open_finding=bool(all_issues),
+                        open_high_or_critical_unverified=any(i.severity in {"high", "critical"} for i in all_issues),
+                        publication_mode=effective_settings.publication_mode,
+                        post_review_summary=effective_settings.post_review_summary,
+                    )
+                )
+                comments, overflow = review_service._build_inline_comments(completed_a)
+                body = review_service._compose_structured_summary(
+                    decision=dec,
+                    executive_summary=review_service._fallback_executive_summary(
+                        decision=dec,
+                        completed_analyses=completed_a,
+                        failed_analyses=failed_a,
+                        skipped_analyses=skipped_a,
+                        overflow_issues=overflow,
+                        comments=comments,
+                        manifest=manifest,
+                    ),
+                    analyses=all_analyses,
+                    overflow_issues=overflow,
+                    comments=comments,
+                    manifest=manifest,
+                )
+                review = ReviewOutput(
+                    event=dec.github_event,
+                    body=body,
+                    comments=comments,
+                    analyses=all_analyses,
+                    coverage=dec.coverage,
+                    recommendation=dec.recommendation,
+                    reasons=dec.reasons,
+                    deferred_paths=manifest.deferred_paths() if manifest else [],
+                    missing_patch_paths=manifest.missing_patch_paths() if manifest else [],
+                )
+            elif review is None:
+                return {"skip_processing": True, "skip_reason": "no review generated"}
+
+            for analysis in review.analyses:
+                tid = f"file:{analysis.path}"
+                if analysis.errored:
+                    failed_ids.append(tid)
+                elif not analysis.skipped:
+                    completed_ids.append(tid)
+
+        for analysis in review.analyses:
+            tid = f"file:{analysis.path}"
+            if analysis.errored:
+                status: Literal["completed", "failed", "skipped"] = "failed"
+            elif analysis.skipped:
+                status = "skipped"
+            else:
+                status = "completed"
+            await tasks.put(
+                StoredTaskResult(
+                    run_id=run_id,
+                    task_id=tid,
+                    status=status,
+                    result_summary={
+                        "assessment": analysis.assessment,
+                        "summary": analysis.summary,
+                        "issue_count": len(analysis.issues),
+                        "issues": [issue.model_dump(by_alias=True) for issue in analysis.issues],
+                        "patch": analysis.patch,
+                        "error_reason": analysis.error_reason,
+                    },
+                )
+            )
+
+        # Preserve prior completed tasks on resume.
+        for tid, prior in prior_results.items():
+            if prior.status == "completed" and tid not in completed_ids:
+                completed_ids.append(tid)
+
+        # Reconcile cross-commit PR findings memory.
         prior_findings = await findings_repo.list_findings(scope)
         removed_paths = {f.path for f in files if f.status == "removed"}
         renamed_map = {f.previous_path: f.path for f in files if f.previous_path}
-        task_outcomes: list[TaskOutcome] = []
-        for analysis in review.analyses:
-            t_status: Literal["completed", "failed", "skipped"] = (
-                "failed" if analysis.errored else ("skipped" if analysis.skipped else "completed")
-            )
-            candidates = [
-                FindingCandidate(
-                    category=issue.issue_type,
-                    severity=issue.severity,
-                    canonical_symbol="",
-                    root_cause=issue.message,
-                    primary_path=analysis.path,
-                    display_line=issue.line,
-                    evidence_anchors=[analysis.path],
-                    verified=False,
-                    message=issue.message,
+        if not task_outcomes:
+            for analysis in review.analyses:
+                t_status: Literal["completed", "failed", "skipped"] = (
+                    "failed" if analysis.errored else ("skipped" if analysis.skipped else "completed")
                 )
-                for issue in analysis.issues
-            ]
-            task_outcomes.append(
-                TaskOutcome(
-                    task_id=f"file:{analysis.path}",
-                    path=analysis.path,
-                    status=t_status,
-                    candidates=candidates,
+                candidates = [
+                    FindingCandidate(
+                        category=issue.issue_type,
+                        severity=issue.severity,
+                        canonical_symbol="",
+                        root_cause=issue.message,
+                        primary_path=analysis.path,
+                        display_line=issue.line,
+                        evidence_anchors=[analysis.path],
+                        verified=False,
+                        message=issue.message,
+                    )
+                    for issue in analysis.issues
+                ]
+                task_outcomes.append(
+                    TaskOutcome(
+                        task_id=f"file:{analysis.path}",
+                        path=analysis.path,
+                        status=t_status,
+                        candidates=candidates,
+                    )
                 )
-            )
         reconciliation = reconcile(
             prior_findings,
             task_outcomes,
@@ -437,18 +824,19 @@ def build_pr_review_graph(
         )
         await findings_repo.save_reconciliation(scope, reconciliation)
 
-        # Incorporate carried blockers / unresolved findings into the PR-wide decision.
+        # Incorporate carried blockers / unresolved findings and RE-RENDER the full summary table.
         from pr_review_agent.policy import ReviewFacts, decide
 
-        if reconciliation.carried_findings or reconciliation.has_uncertain_prior_blocker:
-            all_current_issues = [
-                issue for a in review.analyses if not a.errored and not a.skipped for issue in a.issues
-            ]
+        if reconciliation.carried_findings or reconciliation.has_uncertain_prior_blocker or reconciliation.resolved_findings:
+            completed_a = [a for a in review.analyses if not a.errored and not a.skipped]
+            failed_a = [a for a in review.analyses if a.errored]
+            skipped_a = [a for a in review.analyses if a.skipped]
+            all_current_issues = [issue for a in completed_a for issue in a.issues]
             facts = ReviewFacts(
                 eligible_count=max(1, len(review.analyses)),
-                completed_count=sum(1 for a in review.analyses if not a.errored and not a.skipped),
-                failed_count=sum(1 for a in review.analyses if a.errored),
-                skipped_required_count=sum(1 for a in review.analyses if a.skipped),
+                completed_count=len(completed_a),
+                failed_count=len(failed_a),
+                skipped_required_count=len(skipped_a),
                 coverage_override=review.coverage,
                 uncertain_prior_blocker=reconciliation.has_uncertain_prior_blocker,
                 has_carried_confirmed_blocker=reconciliation.has_carried_confirmed_blocker,
@@ -459,11 +847,28 @@ def build_pr_review_graph(
                 ),
                 publication_mode=effective_settings.publication_mode,
                 post_review_summary=effective_settings.post_review_summary,
+                allow_blocking=effective_settings.publication_mode in {"blocking", "approval"},
+                allow_auto_approve=effective_settings.publication_mode == "approval",
             )
             reconciled_decision = decide(facts)
-            carried_section = "\n\n### Carried Findings\n\n" + "\n".join(
-                f"- `{f.primary_path}:{f.display_line}` [{f.status}/{f.severity}] {f.root_cause}"
-                for f in reconciliation.carried_findings
+            comments, overflow = review_service._build_inline_comments(completed_a)
+            re_rendered_body = review_service._compose_structured_summary(
+                decision=reconciled_decision,
+                executive_summary=review_service._fallback_executive_summary(
+                    decision=reconciled_decision,
+                    completed_analyses=completed_a,
+                    failed_analyses=failed_a,
+                    skipped_analyses=skipped_a,
+                    overflow_issues=overflow,
+                    comments=comments,
+                    manifest=manifest,
+                ),
+                analyses=review.analyses,
+                overflow_issues=overflow,
+                comments=comments,
+                manifest=manifest,
+                carried_findings=reconciliation.carried_findings,
+                resolved_findings=reconciliation.resolved_findings,
             )
             review = review.model_copy(
                 update={
@@ -471,7 +876,7 @@ def build_pr_review_graph(
                     "recommendation": reconciled_decision.recommendation,
                     "event": reconciled_decision.github_event,
                     "reasons": reconciled_decision.reasons,
-                    "body": review.body + (carried_section if reconciliation.carried_findings else ""),
+                    "body": re_rendered_body,
                 }
             )
 

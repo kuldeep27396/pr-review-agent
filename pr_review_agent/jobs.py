@@ -142,20 +142,67 @@ class JobStore(Protocol):
 class InMemoryJobStore:
     """Transactional in-memory implementation matching PostgresJobStore semantics for offline tests."""
 
-    def __init__(self, *, max_attempts: int = 3) -> None:
+    def __init__(self, *, max_attempts: int = 3, max_retained_records: int = 1000) -> None:
         self._lock = asyncio.Lock()
         self._max_attempts = max_attempts
+        self._max_retained_records = max_retained_records
         self._deliveries: dict[tuple[int, str], Receipt] = {}
         self._runs: dict[str, JobRecord] = {}
         self._request_index: dict[tuple[int, str, int, str], str] = {}
+        self._review_gen: dict[tuple[int, str, int], int] = {}
         self._scope_gen: dict[tuple[int, str, int], int] = {}
         self._last_served_installation: dict[int, float] = {}
         self._seq = 0
         self.fail_next_accept: Exception | None = None
         self.healthy: bool = True
 
+    def _prune_locked(self) -> None:
+        if len(self._runs) <= self._max_retained_records:
+            return
+        terminal = [
+            (r.updated_at, r.run_id)
+            for r in self._runs.values()
+            if r.state in {"succeeded", "failed", "superseded", "cancelled"}
+        ]
+        terminal.sort()
+        excess = len(self._runs) - self._max_retained_records
+        removed_ids: set[str] = set()
+        for _, rid in terminal[:excess]:
+            rec = self._runs.pop(rid, None)
+            if rec is not None:
+                removed_ids.add(rid)
+                rkey = (rec.installation_id, rec.repository_id, rec.pr_number, rec.request_key)
+                if self._request_index.get(rkey) == rid:
+                    self._request_index.pop(rkey, None)
+        if removed_ids:
+            stale_deliveries = [dk for dk, rcpt in self._deliveries.items() if rcpt.run_id in removed_ids]
+            for dk in stale_deliveries:
+                self._deliveries.pop(dk, None)
+
     def _now(self) -> datetime:
         return datetime.now(timezone.utc)
+
+    async def release_failed_inline(self, installation_id: int, delivery_id: str, run_id: str) -> None:
+        """Release a failed inline execution so redeliveries or retries can execute again."""
+        async with self._lock:
+            rec = self._runs.pop(run_id, None)
+            if rec is not None:
+                rkey = (rec.installation_id, rec.repository_id, rec.pr_number, rec.request_key)
+                if self._request_index.get(rkey) == run_id:
+                    self._request_index.pop(rkey, None)
+            stale_deliveries = [dk for dk, rcpt in self._deliveries.items() if rcpt.run_id == run_id]
+            for dk in stale_deliveries:
+                self._deliveries.pop(dk, None)
+            self._deliveries.pop((installation_id, delivery_id), None)
+
+    async def mark_inline_succeeded(self, run_id: str) -> None:
+        """Mark an inline run succeeded so subsequent duplicates remain suppressed."""
+        async with self._lock:
+            rec = self._runs.get(run_id)
+            if rec is not None:
+                rec.state = "succeeded"
+                rec.updated_at = self._now()
+            self._prune_locked()
 
     async def accept(self, event: AcceptedEvent) -> Receipt:
         async with self._lock:
@@ -189,6 +236,8 @@ class InMemoryJobStore:
             scope_key = (event.installation_id, event.repository_id, event.pr_number)
             generation = self._scope_gen.get(scope_key, 0) + 1
             self._scope_gen[scope_key] = generation
+            if event.trigger_type == "review":
+                self._review_gen[scope_key] = generation
 
             # Mark earlier pending/queued automatic runs for the same PR superseded on new push.
             if event.trigger_type == "review":
@@ -234,6 +283,7 @@ class InMemoryJobStore:
                 received_at=now,
             )
             self._deliveries[dkey] = receipt
+            self._prune_locked()
             return receipt
 
     async def claim(
@@ -333,6 +383,7 @@ class InMemoryJobStore:
             run.lease_owner = None
             run.lease_until = None
             run.updated_at = now
+            self._prune_locked()
             return True
 
     async def expire_lease_for_test(self, run_id: str) -> None:
@@ -358,6 +409,7 @@ class InMemoryJobStore:
             run.lease_owner = None
             run.lease_until = None
             run.updated_at = now
+            self._prune_locked()
             return True
 
     async def is_latest_generation(self, run_id: str) -> bool:
@@ -365,8 +417,12 @@ class InMemoryJobStore:
             run = self._runs.get(run_id)
             if not run:
                 return False
+            # Independent questions and explicit /staff-review reruns must never be
+            # superseded by automatic reviews or other comments.
+            if run.trigger_type != "review":
+                return True
             scope_key = (run.installation_id, run.repository_id, run.pr_number)
-            return run.generation >= self._scope_gen.get(scope_key, 0)
+            return run.generation >= self._review_gen.get(scope_key, 0)
 
     async def queue_metrics(self) -> dict[str, Any]:
         async with self._lock:
@@ -754,13 +810,18 @@ class PostgresJobStore:
         async with self._pool.connection() as conn:
             cur = await conn.execute(
                 """
-                SELECT r.generation >= (
-                    SELECT COALESCE(MAX(r2.generation), 0)
-                    FROM review_runs r2
-                    WHERE r2.installation_id = r.installation_id
-                      AND r2.repository_id = r.repository_id
-                      AND r2.pr_number = r.pr_number
-                )
+                SELECT
+                    CASE
+                        WHEN r.trigger_type <> 'review' THEN TRUE
+                        ELSE r.generation >= (
+                            SELECT COALESCE(MAX(r2.generation), 0)
+                            FROM review_runs r2
+                            WHERE r2.installation_id = r.installation_id
+                              AND r2.repository_id = r.repository_id
+                              AND r2.pr_number = r.pr_number
+                              AND r2.trigger_type = 'review'
+                        )
+                    END
                 FROM review_runs r
                 WHERE r.run_id = %s
                 """,

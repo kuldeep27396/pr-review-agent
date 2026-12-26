@@ -97,11 +97,17 @@ class IncrementalFindingsTests(unittest.IsolatedAsyncioTestCase):
         ]
         await graph.ainvoke(initial_state_from_payload(_payload("sha-B"), "run-B", run_id="run-B"))
         rev_b = graph.runtime.reviews["run-B"]
+        posted_b = gh.post_review.await_args.args[3]
         self.assertNotEqual(rev_b.recommendation, "no_findings")
         self.assertNotEqual(rev_b.event, "APPROVE")
-        self.assertIn("Negative charge amount", rev_b.body)
+        self.assertIn("Negative charge amount", posted_b.body)
+        # Finding #6: Decision table must match reconciled decision, never claim no_findings.
+        self.assertNotIn("no_findings", posted_b.body)
+        self.assertNotIn("complete review found no remaining issues", posted_b.body.lower())
+        self.assertIn("attention", posted_b.body)
 
-        # Commit C: fixes a.py; finding becomes resolved with evidence.
+        # Commit C: edits a.py with no reported issue -> finding stays needs_verification (finding #10),
+        # never silently resolved purely by model omission.
         snap_c = Snapshot(scope=Scope(installation_id=1, repository_id="owner/repo", pr_number=7), base_sha="base-1", merge_base_sha="base-1", head_sha="sha-C")
         gh.get_pull_request.return_value = PullRequestContext(number=7, title="PR", html_url="https://x", base_sha="base-1", head_sha="sha-C", head_ref="feat")
         gh.get_latest_agent_review_commit.return_value = "sha-B"
@@ -114,12 +120,23 @@ class IncrementalFindingsTests(unittest.IsolatedAsyncioTestCase):
         ]
         await graph.ainvoke(initial_state_from_payload(_payload("sha-C"), "run-C", run_id="run-C"))
         rev_c = graph.runtime.reviews["run-C"]
-        self.assertEqual(rev_c.recommendation, "no_findings")
+        self.assertEqual(rev_c.recommendation, "incomplete")
 
         stored = await finding_store.list_findings(snap_c.scope)
         self.assertEqual(len(stored), 1)
-        self.assertEqual(stored[0].status, "resolved")
-        self.assertEqual(stored[0].resolution_evidence, "checked_current_implementation")
+        self.assertEqual(stored[0].status, "needs_verification")
+
+        # Explicit resolution evidence closes the finding cleanly.
+        resolved_rec = reconcile(
+            stored,
+            [TaskOutcome(task_id="file:a.py", path="a.py", status="completed", candidates=[])],
+            snap_c,
+            resolved_fingerprints={stored[0].fingerprint},
+        )
+        await finding_store.save_reconciliation(snap_c.scope, resolved_rec)
+        after = await finding_store.list_findings(snap_c.scope)
+        self.assertEqual(after[0].status, "resolved")
+        self.assertEqual(after[0].resolution_evidence, "checked_current_implementation")
 
     async def test_operator_dismissal_and_rename_and_unavailable_compare(self):
         scope = Scope(installation_id=1, repository_id="owner/repo", pr_number=9)

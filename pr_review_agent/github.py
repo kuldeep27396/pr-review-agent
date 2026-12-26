@@ -22,6 +22,7 @@ from pr_review_agent.models import (
     GitHubChangedFile,
     GitHubCompareResponse,
     GitHubPullRequest,
+    GitHubReviewComment,
     GitHubReviewRecord,
     PullRequestContext,
     ReviewOutput,
@@ -552,6 +553,31 @@ class GitHubClient:
             pass
         return None
 
+    async def list_review_comments(
+        self,
+        owner: str,
+        repo: str,
+        pr_number: int,
+        installation_token: str,
+    ) -> list[GitHubReviewComment]:
+        comments: list[GitHubReviewComment] = []
+        page = 1
+        while True:
+            response = await self._installation_request(
+                "GET",
+                f"/repos/{owner}/{repo}/pulls/{pr_number}/comments",
+                installation_token,
+                params={"per_page": 100, "page": page},
+            )
+            batch = [GitHubReviewComment.model_validate(item) for item in response.json()]
+            if not batch:
+                break
+            comments.extend(batch)
+            if len(batch) < 100:
+                break
+            page += 1
+        return comments
+
     async def reply_to_review_comment(
         self,
         owner: str,
@@ -560,13 +586,20 @@ class GitHubClient:
         in_reply_to: int,
         body: str,
         installation_token: str,
-    ) -> None:
-        await self._installation_request(
+    ) -> int | None:
+        response = await self._installation_request(
             "POST",
             f"/repos/{owner}/{repo}/pulls/{pr_number}/comments",
             installation_token,
             json={"body": body, "in_reply_to": in_reply_to},
         )
+        try:
+            data = response.json()
+            if isinstance(data, dict) and data.get("id") is not None:
+                return int(data["id"])
+        except Exception:
+            pass
+        return None
 
     async def post_issue_comment(
         self,

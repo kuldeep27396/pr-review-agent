@@ -120,6 +120,12 @@ def initial_state_from_payload(
     )
 
 
+def route_after_fetch_pr_context(state: PRReviewGraphState) -> Literal["resolve_effective_settings", END]:
+    if state.skip_processing:
+        return END
+    return "resolve_effective_settings"
+
+
 def route_after_rule_evaluation(state: PRReviewGraphState) -> Literal["determine_incremental_scope", END]:
     if state.skip_processing:
         return END
@@ -192,11 +198,48 @@ def build_pr_review_graph(
             state.pr_number,
             token,
         )
+        fetched_base = pr_context.base_sha or state.base_sha
+        fetched_merge_base = pr_context.merge_base_sha or fetched_base
+        fetched_head = pr_context.head_sha or state.head_sha
+        if (
+            (state.base_sha and pr_context.base_sha and pr_context.base_sha != state.base_sha)
+            or (state.merge_base_sha and pr_context.merge_base_sha and pr_context.merge_base_sha != state.merge_base_sha)
+            or (state.head_sha and pr_context.head_sha and pr_context.head_sha != state.head_sha)
+        ):
+            logger.info(
+                "Snapshot changed before review start owner=%s repo=%s pr=%s run_id=%s",
+                state.owner,
+                state.repo,
+                state.pr_number,
+                run_id,
+            )
+            return {"skip_processing": True, "skip_reason": "snapshot_changed"}
+        fetched_snapshot = Snapshot(
+            scope=Scope(
+                installation_id=state.installation_id,
+                repository_id=state.repository_id or f"{state.owner}/{state.repo}",
+                pr_number=state.pr_number,
+            ),
+            base_sha=fetched_base,
+            merge_base_sha=fetched_merge_base,
+            head_sha=fetched_head,
+        )
+        lease = rt.leases.get(run_id)
+        if lease is not None and job_store is not None and hasattr(job_store, "pin_snapshot"):
+            if not await job_store.pin_snapshot(lease, fetched_snapshot):
+                logger.info(
+                    "Snapshot pin rejected owner=%s repo=%s pr=%s run_id=%s",
+                    state.owner,
+                    state.repo,
+                    state.pr_number,
+                    run_id,
+                )
+                return {"skip_processing": True, "skip_reason": "snapshot_changed"}
         rt.pr_contexts[run_id] = pr_context
         return {
-            "base_sha": pr_context.base_sha or state.base_sha,
-            "merge_base_sha": pr_context.merge_base_sha or pr_context.base_sha or state.base_sha,
-            "head_sha": pr_context.head_sha or state.head_sha,
+            "base_sha": fetched_base,
+            "merge_base_sha": fetched_merge_base,
+            "head_sha": fetched_head,
         }
 
     async def resolve_effective_settings(state: PRReviewGraphState) -> dict[str, Any]:
@@ -596,7 +639,26 @@ def build_pr_review_graph(
         )
 
         # Resume awareness: load already completed task results for this run_id.
+        identity = {
+            "snapshot": snapshot.model_dump(mode="json"),
+            "policy": state.policy_version,
+            "engine": effective_settings.review_engine,
+            "model": effective_settings.review_model,
+        }
         prior_results = await tasks.get_all(run_id)
+        for prior in prior_results.values():
+            prior_id = prior.result_summary.get("identity")
+            if (
+                isinstance(prior_id, dict)
+                and "snapshot" in prior_id
+                and prior_id["snapshot"] != identity["snapshot"]
+            ):
+                logger.info(
+                    "Stored task snapshot differs from current snapshot; superseding run_id=%s",
+                    run_id,
+                )
+                return {"skip_processing": True, "skip_reason": "snapshot_changed"}
+
         review_service = ReviewService(effective_settings, llm_client, logger)
 
         restored_analyses: list[FileReview] = []
@@ -604,7 +666,12 @@ def build_pr_review_graph(
         for f in files:
             tid = f"file:{f.path}"
             prior = prior_results.get(tid)
-            if prior is not None and prior.status == "completed":
+            reusable = (
+                prior is not None
+                and prior.status == "completed"
+                and prior.result_summary.get("identity") == identity
+            )
+            if reusable:
                 summary_data = prior.result_summary
                 raw_issues = summary_data.get("issues", [])
                 restored_issues = [ReviewIssue.model_validate(item) for item in raw_issues] if isinstance(raw_issues, list) else []
@@ -614,7 +681,7 @@ def build_pr_review_graph(
                         assessment=str(summary_data.get("assessment") or "APPROVE"),
                         summary=str(summary_data.get("summary") or "Restored from completed task checkpoint."),
                         issues=restored_issues,
-                        patch=str(summary_data.get("patch") or f.patch),
+                        patch=f.patch,
                     )
                 )
                 if manifest is not None:
@@ -769,6 +836,7 @@ def build_pr_review_graph(
                     task_id=tid,
                     status=status,
                     result_summary={
+                        "identity": identity,
                         "assessment": analysis.assessment,
                         "summary": analysis.summary,
                         "issue_count": len(analysis.issues),
@@ -779,9 +847,13 @@ def build_pr_review_graph(
                 )
             )
 
-        # Preserve prior completed tasks on resume.
+        # Preserve prior completed tasks on resume (only matching identity).
         for tid, prior in prior_results.items():
-            if prior.status == "completed" and tid not in completed_ids:
+            if (
+                prior.status == "completed"
+                and prior.result_summary.get("identity") == identity
+                and tid not in completed_ids
+            ):
                 completed_ids.append(tid)
 
         # Reconcile cross-commit PR findings memory.
@@ -970,7 +1042,7 @@ def build_pr_review_graph(
     builder.add_edge(START, "initialize_context")
     builder.add_edge("initialize_context", "fetch_installation_token")
     builder.add_edge("fetch_installation_token", "fetch_pull_request_context")
-    builder.add_edge("fetch_pull_request_context", "resolve_effective_settings")
+    builder.add_conditional_edges("fetch_pull_request_context", route_after_fetch_pr_context)
     builder.add_edge("resolve_effective_settings", "apply_pr_rules")
     builder.add_conditional_edges("apply_pr_rules", route_after_rule_evaluation)
     builder.add_conditional_edges("determine_incremental_scope", route_after_incremental_scope)

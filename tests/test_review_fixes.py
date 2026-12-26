@@ -150,6 +150,231 @@ class PR32ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await ctx.close()
 
+    async def test_f1_queued_command_retry_supersedes_on_head_or_base_drift_and_resumes_same_snapshot(self):
+        from unittest.mock import patch
+
+        def _cmd_payload():
+            return {
+                "action": "created",
+                "comment": {
+                    "id": 55,
+                    "body": "/staff-review check auth",
+                    "author_association": "OWNER",
+                    "updated_at": "2026-12-26T12:00:00Z",
+                    "user": {"login": "owner", "type": "User"},
+                },
+                "issue": {"number": 7, "pull_request": {"url": "https://x", "merged_at": None}},
+                "repository": {"name": "repo", "owner": {"login": "owner"}},
+                "installation": {"id": 1},
+            }
+
+        def _set_pr_snapshot(gh, settings, *, base_sha: str, head_sha: str, line: str):
+            pr = PullRequestContext(
+                number=7,
+                title="PR",
+                body="",
+                html_url="https://x",
+                base_sha=base_sha,
+                merge_base_sha=base_sha,
+                head_sha=head_sha,
+                head_ref="feat",
+                state="open",
+            )
+            gh.get_pull_request = AsyncMock(return_value=pr)
+            snap = Snapshot(
+                scope=Scope(installation_id=1, repository_id="owner/repo", pr_number=7),
+                base_sha=base_sha,
+                merge_base_sha=base_sha,
+                head_sha=head_sha,
+            )
+            change = GitHubChangedFile(
+                filename="a.py",
+                status="modified",
+                additions=1,
+                deletions=1,
+                changes=2,
+                patch=f"@@ -1 +1 @@\n-x = 1\n+{line}\n",
+            )
+            gh.get_review_manifest = AsyncMock(
+                return_value=(
+                    build_manifest(snap, [change], settings),
+                    [
+                        ChangedFile(
+                            path="a.py",
+                            status="modified",
+                            additions=1,
+                            deletions=1,
+                            patch=change.patch,
+                            content=f"{line}\n",
+                            base_content="x = 1\n",
+                        )
+                    ],
+                )
+            )
+
+        with patch("pr_review_agent.jobs.compute_backoff_seconds", return_value=0.0):
+            # Case 1: Head drifts A -> B between attempts; retry must supersede without posting.
+            store = InMemoryJobStore(max_attempts=3)
+            ctx = AppContext(_settings(publication_mode="approval"), job_store=store)
+            try:
+                _configure_fake_gh(ctx.github_client, ctx.settings, head_sha="A")
+                _set_pr_snapshot(ctx.github_client, ctx.settings, base_sha="base-1", head_sha="A", line="x = 2")
+                ctx.github_client.list_reviews = AsyncMock(side_effect=[TimeoutError("pre-write timeout"), []])
+                ctx.llm_client.chat = AsyncMock(
+                    side_effect=[
+                        json.dumps({"assessment": "APPROVE", "summary": "A is clean.", "issues": []}),
+                        "- clean",
+                        "Answer A",
+                    ]
+                )
+                handler = WebhookHandler(ctx)
+                resp = await handler.handle_webhook(_req("issue_comment", _cmd_payload(), "d-f1-head"))
+                run_id = json.loads(resp.body)["run_id"]
+                worker = ReviewWorker(ctx, worker_id="w1")
+                self.assertTrue(await worker.run_once())
+                self.assertEqual((await store.get_run(run_id)).state, "queued")
+                self.assertEqual((await store.get_run(run_id)).head_sha, "A")
+
+                _set_pr_snapshot(ctx.github_client, ctx.settings, base_sha="base-1", head_sha="B", line="x = 1 / 0")
+                self.assertTrue(await worker.run_once())
+                retried = await store.get_run(run_id)
+                self.assertEqual(retried.state, "superseded")
+                self.assertEqual(retried.head_sha, "A")
+                ctx.github_client.post_review.assert_not_awaited()
+                ctx.github_client.post_issue_comment.assert_not_awaited()
+
+                # A separate review event for B must actually see "1 / 0".
+                seen_prompts: list[str] = []
+
+                async def capture_chat(messages, **kwargs):
+                    seen_prompts.append(str(messages))
+                    if len(seen_prompts) == 1:
+                        return json.dumps({"assessment": "COMMENT", "summary": "Div by zero.", "issues": []})
+                    return "- div by zero"
+
+                ctx.llm_client.chat = AsyncMock(side_effect=capture_chat)
+                b_resp = await handler.handle_webhook(_req("pull_request", _pr_payload(head_sha="B"), "d-f1-b"))
+                self.assertEqual(b_resp.status_code, 202)
+                self.assertTrue(await worker.run_once())
+                self.assertTrue(any("1 / 0" in p for p in seen_prompts))
+            finally:
+                await ctx.close()
+
+            # Case 2: Base-only drift base-1 -> base-2 must supersede retry too.
+            store_base = InMemoryJobStore(max_attempts=3)
+            ctx_base = AppContext(_settings(), job_store=store_base)
+            try:
+                _configure_fake_gh(ctx_base.github_client, ctx_base.settings, head_sha="A")
+                _set_pr_snapshot(ctx_base.github_client, ctx_base.settings, base_sha="base-1", head_sha="A", line="x = 2")
+                ctx_base.github_client.list_reviews = AsyncMock(side_effect=[TimeoutError("pre-write timeout"), []])
+                ctx_base.llm_client.chat = AsyncMock(
+                    side_effect=[
+                        json.dumps({"assessment": "APPROVE", "summary": "A is clean.", "issues": []}),
+                        "- clean",
+                    ]
+                )
+                resp = await WebhookHandler(ctx_base).handle_webhook(_req("issue_comment", _cmd_payload(), "d-f1-base"))
+                run_id = json.loads(resp.body)["run_id"]
+                worker = ReviewWorker(ctx_base, worker_id="w1")
+                self.assertTrue(await worker.run_once())
+                _set_pr_snapshot(ctx_base.github_client, ctx_base.settings, base_sha="base-2", head_sha="A", line="x = 2")
+                self.assertTrue(await worker.run_once())
+                self.assertEqual((await store_base.get_run(run_id)).state, "superseded")
+                ctx_base.github_client.post_review.assert_not_awaited()
+                ctx_base.github_client.post_issue_comment.assert_not_awaited()
+            finally:
+                await ctx_base.close()
+
+            # Case 3: Unchanged snapshot resumes with zero extra file-analysis LLM calls.
+            store_same = InMemoryJobStore(max_attempts=3)
+            ctx_same = AppContext(_settings(), job_store=store_same)
+            try:
+                _configure_fake_gh(ctx_same.github_client, ctx_same.settings, head_sha="A")
+                _set_pr_snapshot(ctx_same.github_client, ctx_same.settings, base_sha="base-1", head_sha="A", line="x = 2")
+                ctx_same.github_client.list_reviews = AsyncMock(side_effect=[TimeoutError("pre-write timeout"), []])
+                ctx_same.llm_client.chat = AsyncMock(
+                    side_effect=[
+                        json.dumps({"assessment": "COMMENT", "summary": "Issue on A.", "issues": [{"line": 1, "type": "bug", "severity": "medium", "message": "Check x", "suggestion": "fix"}]}),
+                        "- summary",
+                        "- summary 2",
+                        "Answer A",
+                    ]
+                )
+                resp = await WebhookHandler(ctx_same).handle_webhook(_req("issue_comment", _cmd_payload(), "d-f1-same"))
+                run_id = json.loads(resp.body)["run_id"]
+                worker = ReviewWorker(ctx_same, worker_id="w1")
+                self.assertTrue(await worker.run_once())
+                first_calls = ctx_same.llm_client.chat.await_count
+                self.assertTrue(await worker.run_once())
+                self.assertEqual((await store_same.get_run(run_id)).state, "succeeded")
+                # Only summary + answer on retry; file analysis was restored, not re-run.
+                ctx_same.github_client.post_review.assert_awaited_once()
+                posted = ctx_same.github_client.post_review.await_args.args[3]
+                self.assertIn("Check x", posted.body)
+                self.assertLessEqual(ctx_same.llm_client.chat.await_count - first_calls, 2)
+            finally:
+                await ctx_same.close()
+
+    async def test_f1_automatic_request_key_includes_base_sha(self):
+        store = InMemoryJobStore()
+        r1 = await store.accept(
+            AcceptedEvent(installation_id=1, delivery_id="d1", event_type="pull_request", action="synchronize", repository_id="owner/repo", pr_number=7, trigger_type="review", base_sha="base-1", head_sha="head-1")
+        )
+        r2 = await store.accept(
+            AcceptedEvent(installation_id=1, delivery_id="d2", event_type="pull_request", action="synchronize", repository_id="owner/repo", pr_number=7, trigger_type="review", base_sha="base-2", head_sha="head-1")
+        )
+        self.assertNotEqual(r1.run_id, r2.run_id)
+        self.assertFalse(await store.is_latest_generation(r1.run_id))
+
+    async def test_f1_publisher_never_retargets_published_intent_to_new_snapshot(self):
+        pub_store = InMemoryPublicationStore()
+        gh = AsyncMock()
+        gh.get_pull_request.return_value = PullRequestContext(
+            number=7, title="PR", html_url="https://x", base_sha="base-1", head_sha="head-B", head_ref="feat", state="open"
+        )
+        gh.list_reviews.return_value = []
+        gh.post_review.return_value = 99
+        publisher = Publisher(gh, pub_store, logging.getLogger("pub"))
+        snap_a = Snapshot(scope=Scope(installation_id=1, repository_id="owner/repo", pr_number=7), base_sha="base-1", merge_base_sha="base-1", head_sha="head-A")
+        snap_b = snap_a.model_copy(update={"head_sha": "head-B"})
+        gh.get_pull_request.return_value = PullRequestContext(
+            number=7, title="PR", html_url="https://x", base_sha="base-1", head_sha="head-A", head_ref="feat", state="open"
+        )
+        r_a = await publisher.publish("run-pin", Decision(coverage="complete", recommendation="no_findings", github_event="COMMENT"), review=ReviewOutput(event="COMMENT", body="a", comments=[], analyses=[]), owner="owner", repo="repo", snapshot=snap_a, installation_token="tok", publication_mode="advisory")
+        self.assertEqual(r_a.state, "published")
+        gh.get_pull_request.return_value = PullRequestContext(
+            number=7, title="PR", html_url="https://x", base_sha="base-1", head_sha="head-B", head_ref="feat", state="open"
+        )
+        r_b = await publisher.publish("run-pin", Decision(coverage="complete", recommendation="no_findings", github_event="COMMENT"), review=ReviewOutput(event="COMMENT", body="b", comments=[], analyses=[]), owner="owner", repo="repo", snapshot=snap_b, installation_token="tok", publication_mode="advisory")
+        self.assertEqual(r_b.state, "superseded")
+        intent = await pub_store.get_by_target("run-pin", "review", "summary")
+        self.assertEqual(intent.state, "published")
+        self.assertEqual(intent.intended_commit_sha, "head-A")
+
+    async def test_f1_unversioned_task_row_is_cache_miss(self):
+        settings = _settings()
+        task_store = InMemoryTaskResultStore()
+        await task_store.put(
+            StoredTaskResult(
+                run_id="run-uv",
+                task_id="file:a.py",
+                status="completed",
+                result_summary={"assessment": "APPROVE", "summary": "Old unversioned.", "issues": []},
+            )
+        )
+        gh = AsyncMock()
+        _configure_fake_gh(gh, settings)
+        llm = AsyncMock()
+        llm.chat.side_effect = [
+            json.dumps({"assessment": "APPROVE", "summary": "Freshly reviewed.", "issues": []}),
+            "- fresh",
+        ]
+        g = build_pr_review_graph(settings, gh, llm, logging.getLogger("uv"), task_store=task_store)
+        from pr_review_agent.models import PullRequestWebhookPayload
+
+        await g.ainvoke(initial_state_from_payload(PullRequestWebhookPayload.model_validate(_pr_payload()), "run-uv", run_id="run-uv"))
+        self.assertEqual(llm.chat.await_count, 2)
+
     async def test_02_queued_staff_review_command_runs_review_and_reply(self):
         store = InMemoryJobStore()
         ctx = AppContext(_settings(), job_store=store)
@@ -279,7 +504,12 @@ class PR32ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
             await ctx_q.close()
 
     async def test_08_and_09_resume_restores_completed_analysis_and_fresh_worker_keeps_findings(self):
+        from pr_review_agent.policy import resolve_policy
+
         settings = _settings()
+        scope = Scope(installation_id=1, repository_id="owner/repo", pr_number=7)
+        snap = Snapshot(scope=scope, base_sha="base-1", merge_base_sha="base-1", head_sha="head-1")
+        policy = resolve_policy(scope, base_sha="base-1", service_settings=settings)
         task_store = InMemoryTaskResultStore()
         finding_store = InMemoryFindingStore()
         await task_store.put(
@@ -288,6 +518,12 @@ class PR32ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                 task_id="file:a.py",
                 status="completed",
                 result_summary={
+                    "identity": {
+                        "snapshot": snap.model_dump(mode="json"),
+                        "policy": policy.policy_version,
+                        "engine": settings.review_engine,
+                        "model": settings.review_model,
+                    },
                     "assessment": "COMMENT",
                     "summary": "Found issue earlier.",
                     "issues": [{"line": 1, "type": "bug", "severity": "high", "message": "Real bug", "suggestion": "Fix"}],

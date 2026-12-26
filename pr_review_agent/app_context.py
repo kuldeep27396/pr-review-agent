@@ -127,10 +127,17 @@ class AppContext:
         )
         self.graph_runtime.leases[lease.run_id] = lease
         try:
-            await self.pr_review_graph.ainvoke(
+            result_state = await self.pr_review_graph.ainvoke(
                 state,
                 config={"configurable": {"thread_id": lease.run_id}},
             )
+            receipt = self.graph_runtime.receipts.get(lease.run_id)
+            if isinstance(result_state, dict) and result_state.get("skip_reason") == "snapshot_changed":
+                return RunResult(status="superseded", error_code="snapshot_changed")
+            if receipt is not None and receipt.state == "superseded":
+                return RunResult(status="superseded", error_code="review_superseded")
+            if receipt is not None and receipt.state in {"publishing", "ambiguous"}:
+                return RunResult(status="retry", error_code="review_reconciliation_required")
         finally:
             self.graph_runtime.clear_run(lease.run_id)
         return RunResult(status="succeeded")
@@ -163,13 +170,12 @@ class AppContext:
         if raw_issue:
             payload = IssueCommentWebhookPayload.model_validate(raw_issue)
             command_text = str(lease.payload_ref.get("prompt") or "")
-            ok = await self.run_issue_comment_rerun(
+            return await self.run_issue_comment_rerun(
                 payload,
                 lease.run_id,
                 command_text,
                 lease=lease,
             )
-            return RunResult(status="succeeded" if ok else "retry", error_code="" if ok else "rerun_failed")
         return await self.execute_review_lease(lease)
 
     async def run_issue_comment_rerun(
@@ -179,7 +185,7 @@ class AppContext:
         command_text: str,
         *,
         lease: Lease | None = None,
-    ) -> bool:
+    ) -> RunResult:
         owner = payload.repository.owner.login
         repo = payload.repository.name
         pr_number = payload.issue.number
@@ -187,7 +193,7 @@ class AppContext:
 
         try:
             if payload.comment.user.type == "Bot":
-                return True
+                return RunResult(status="succeeded")
 
             installation_token = await self.github_client.get_installation_token(installation_id)
             pr_context = await self.github_client.get_pull_request(
@@ -196,6 +202,26 @@ class AppContext:
                 pr_number,
                 installation_token,
             )
+            fetched_snapshot = Snapshot(
+                scope=Scope(
+                    installation_id=installation_id,
+                    repository_id=f"{owner}/{repo}",
+                    pr_number=pr_number,
+                ),
+                base_sha=pr_context.base_sha,
+                merge_base_sha=pr_context.merge_base_sha or pr_context.base_sha,
+                head_sha=pr_context.head_sha,
+            )
+            if lease is not None:
+                if not await self.job_store.pin_snapshot(lease, fetched_snapshot):
+                    return RunResult(status="superseded", error_code="snapshot_changed")
+                lease = lease.model_copy(
+                    update={
+                        "base_sha": lease.base_sha or fetched_snapshot.base_sha,
+                        "merge_base_sha": lease.merge_base_sha or fetched_snapshot.merge_base_sha,
+                        "head_sha": lease.head_sha or fetched_snapshot.head_sha,
+                    }
+                )
             synthetic_pr_payload = PullRequestWebhookPayload.model_validate(
                 {
                     "action": "synchronize",
@@ -218,13 +244,20 @@ class AppContext:
                 run_id,
                 run_id=run_id,
                 force_full_review=True,
-            )
+            ).model_copy(update={"merge_base_sha": fetched_snapshot.merge_base_sha})
             if lease is not None:
                 self.graph_runtime.leases[run_id] = lease
-            await self.pr_review_graph.ainvoke(
+            result_state = await self.pr_review_graph.ainvoke(
                 state,
                 config={"configurable": {"thread_id": run_id}},
             )
+            receipt = self.graph_runtime.receipts.get(run_id)
+            if isinstance(result_state, dict) and result_state.get("skip_reason") == "snapshot_changed":
+                return RunResult(status="superseded", error_code="snapshot_changed")
+            if receipt is not None and receipt.state == "superseded":
+                return RunResult(status="superseded", error_code="review_superseded")
+            if receipt is not None and receipt.state in {"publishing", "ambiguous"}:
+                return RunResult(status="retry", error_code="review_reconciliation_required")
             review: ReviewOutput | None = self.graph_runtime.reviews.get(run_id)
             effective_settings = self.graph_runtime.effective_settings.get(run_id) or self.settings
             review_service = self.create_review_service(effective_settings)
@@ -244,7 +277,7 @@ class AppContext:
                 pr_number,
                 review is not None,
             )
-            return True
+            return RunResult(status="succeeded")
         except Exception:
             self.logger.exception(
                 "Failed processing issue comment owner=%s repo=%s pr=%s",
@@ -252,7 +285,7 @@ class AppContext:
                 repo,
                 pr_number,
             )
-            return False
+            return RunResult(status="retry", error_code="rerun_failed")
         finally:
             self.graph_runtime.clear_run(run_id)
 

@@ -424,4 +424,5 @@ class WebhookHandler:
         delivery_id: str,
         command_text: str,
     ) -> bool:
-        return await self.context.run_issue_comment_rerun(payload, delivery_id, command_text)
+        result = await self.context.run_issue_comment_rerun(payload, delivery_id, command_text)
+        return result.status in {"succeeded", "superseded", "cancelled"}

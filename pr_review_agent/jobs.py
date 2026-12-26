@@ -41,7 +41,7 @@ class AcceptedEvent(BaseModel):
             suffix = self.request_id or self.delivery_id
             raw = f"{self.trigger_type}:{self.head_sha}:{suffix}"
         else:
-            raw = f"auto:{self.action}:{self.head_sha}"
+            raw = f"auto:{self.action}:{self.base_sha}:{self.head_sha}"
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
 
@@ -130,6 +130,7 @@ class JobStore(Protocol):
         max_per_installation: int = 2,
     ) -> Lease | None: ...
     async def heartbeat(self, lease: Lease, *, lease_seconds: int = 60) -> bool: ...
+    async def pin_snapshot(self, lease: Lease, snapshot: Any) -> bool: ...
     async def finish(self, lease: Lease, result: RunResult) -> bool: ...
     async def get_run(self, run_id: str) -> JobRecord | None: ...
     async def replay_run(self, run_id: str) -> bool: ...
@@ -357,6 +358,36 @@ class InMemoryJobStore:
                 return False
             now = self._now()
             run.lease_until = now + timedelta(seconds=lease_seconds)
+            run.updated_at = now
+            return True
+
+    async def pin_snapshot(self, lease: Lease, snapshot: Any) -> bool:
+        async with self._lock:
+            run = self._runs.get(lease.run_id)
+            now = self._now()
+            if not run or run.state != "running":
+                return False
+            if run.lease_until is None or run.lease_until <= now:
+                return False
+            if run.lease_owner != lease.lease_owner or run.lease_version != lease.lease_version:
+                return False
+            if (
+                run.installation_id != snapshot.scope.installation_id
+                or str(run.repository_id) != str(snapshot.scope.repository_id)
+                or run.pr_number != snapshot.scope.pr_number
+            ):
+                return False
+            for field in ("base_sha", "merge_base_sha", "head_sha"):
+                existing = getattr(run, field)
+                incoming = getattr(snapshot, field)
+                if existing and incoming != existing:
+                    return False
+            if not run.base_sha and snapshot.base_sha:
+                run.base_sha = snapshot.base_sha
+            if not run.merge_base_sha and snapshot.merge_base_sha:
+                run.merge_base_sha = snapshot.merge_base_sha
+            if not run.head_sha and snapshot.head_sha:
+                run.head_sha = snapshot.head_sha
             run.updated_at = now
             return True
 
@@ -678,6 +709,46 @@ class PostgresJobStore:
                       AND lease_version = %s
                     """,
                     (lease_seconds, lease.run_id, lease.lease_owner, lease.lease_version),
+                )
+                return cur.rowcount == 1
+
+    async def pin_snapshot(self, lease: Lease, snapshot: Any) -> bool:
+        await self.open()
+        async with self._pool.connection() as conn:
+            async with conn.transaction():
+                cur = await conn.execute(
+                    """
+                    UPDATE review_runs
+                    SET base_sha = CASE WHEN base_sha = '' THEN %s ELSE base_sha END,
+                        merge_base_sha = CASE WHEN merge_base_sha = '' THEN %s ELSE merge_base_sha END,
+                        head_sha = CASE WHEN head_sha = '' THEN %s ELSE head_sha END,
+                        updated_at = NOW()
+                    WHERE run_id = %s
+                      AND state = 'running'
+                      AND lease_until > NOW()
+                      AND lease_owner = %s
+                      AND lease_version = %s
+                      AND installation_id = %s
+                      AND repository_id = %s
+                      AND pr_number = %s
+                      AND (base_sha = '' OR base_sha = %s)
+                      AND (merge_base_sha = '' OR merge_base_sha = %s)
+                      AND (head_sha = '' OR head_sha = %s)
+                    """,
+                    (
+                        snapshot.base_sha,
+                        snapshot.merge_base_sha,
+                        snapshot.head_sha,
+                        lease.run_id,
+                        lease.lease_owner,
+                        lease.lease_version,
+                        snapshot.scope.installation_id,
+                        str(snapshot.scope.repository_id),
+                        snapshot.scope.pr_number,
+                        snapshot.base_sha,
+                        snapshot.merge_base_sha,
+                        snapshot.head_sha,
+                    ),
                 )
                 return cur.rowcount == 1
 

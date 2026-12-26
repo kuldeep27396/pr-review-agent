@@ -123,14 +123,27 @@ class RecoveryAndReconciliationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("gsk-test", serialized)
 
     async def test_resume_skips_already_completed_task_results(self):
+        from pr_review_agent.policy import resolve_policy
+
         settings = _settings()
+        snap = _snapshot()
+        policy = resolve_policy(snap.scope, base_sha="base-1", service_settings=settings)
         task_store = InMemoryTaskResultStore()
         await task_store.put(
             StoredTaskResult(
                 run_id="run-resume",
                 task_id="file:already_done.py",
                 status="completed",
-                result_summary={"assessment": "APPROVE", "issue_count": 0},
+                result_summary={
+                    "identity": {
+                        "snapshot": snap.model_dump(mode="json"),
+                        "policy": policy.policy_version,
+                        "engine": settings.review_engine,
+                        "model": settings.review_model,
+                    },
+                    "assessment": "APPROVE",
+                    "issue_count": 0,
+                },
             )
         )
         gh = AsyncMock()
@@ -139,7 +152,6 @@ class RecoveryAndReconciliationTests(unittest.IsolatedAsyncioTestCase):
             number=7, title="PR", body="", html_url="https://x", base_sha="base-1", head_sha="head-A", head_ref="feat"
         )
         gh.get_repo_config_text.return_value = None
-        snap = _snapshot()
         changes = [
             GitHubChangedFile(filename="already_done.py", status="added", additions=1, deletions=0, changes=1, patch="@@ -0,0 +1 @@\n+a = 1\n"),
             GitHubChangedFile(filename="remaining.py", status="added", additions=1, deletions=0, changes=1, patch="@@ -0,0 +1 @@\n+b = 2\n"),

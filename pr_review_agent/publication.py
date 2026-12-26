@@ -432,6 +432,26 @@ class Publisher:
             )
         )
 
+        # Fence publication to the exact original scope, base, and head before any shortcut.
+        if (
+            intent.installation_id != snapshot.scope.installation_id
+            or intent.repository_id != str(snapshot.scope.repository_id)
+            or intent.pr_number != snapshot.scope.pr_number
+            or intent.intended_base_sha != snapshot.base_sha
+            or intent.intended_commit_sha != snapshot.head_sha
+        ):
+            if intent.state == "pending":
+                await self.store.update_state(intent.operation_id, "superseded", error_code="snapshot_changed")
+            return PublicationReceipt(
+                operation_id=intent.operation_id,
+                run_id=run_id,
+                kind=kind,
+                target_key=target_key,
+                state="superseded",
+                intended_commit_sha=intent.intended_commit_sha,
+                reason="intent snapshot does not match requested snapshot",
+            )
+
         if intent.state == "published":
             return PublicationReceipt(
                 operation_id=intent.operation_id,

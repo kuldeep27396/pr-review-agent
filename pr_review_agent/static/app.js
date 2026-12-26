@@ -1,16 +1,31 @@
 (function () {
   "use strict";
 
-  // Scroll progress rail
+  function escapeHtml(value) {
+    return String(value ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  // Scroll progress rail (throttled with requestAnimationFrame)
   const progressBar = document.getElementById("scroll-progress");
   if (progressBar) {
+    let ticking = false;
     window.addEventListener(
       "scroll",
       () => {
-        const doc = document.documentElement;
-        const max = Math.max(1, doc.scrollHeight - window.innerHeight);
-        const pct = Math.min(100, Math.max(0, (window.scrollY / max) * 100));
-        progressBar.style.width = `${pct}%`;
+        if (ticking) return;
+        ticking = true;
+        window.requestAnimationFrame(() => {
+          const doc = document.documentElement;
+          const max = Math.max(1, doc.scrollHeight - window.innerHeight);
+          const pct = Math.min(100, Math.max(0, (window.scrollY / max) * 100));
+          progressBar.style.width = `${pct}%`;
+          ticking = false;
+        });
       },
       { passive: true }
     );
@@ -92,20 +107,20 @@
     if (!data || !prBody) return;
     prBody.innerHTML = `
       <div class="pr-header-meta">
-        <a href="${data.url}" target="_blank" rel="noreferrer"><strong>${data.label}</strong></a>
-        <span class="verdict-pill ${data.badgeClass}">${data.badgeText}</span>
+        <a href="${escapeHtml(data.url)}" target="_blank" rel="noreferrer"><strong>${escapeHtml(data.label)}</strong></a>
+        <span class="verdict-pill ${escapeHtml(data.badgeClass)}">${escapeHtml(data.badgeText)}</span>
       </div>
       ${data.items
         .map(
           (item) => `
         <div class="diff-finding">
           <div class="diff-file-head">
-            <span>${item.file}</span>
-            <span class="verdict-pill ${item.sevClass}">${item.severity}</span>
+            <span>${escapeHtml(item.file)}</span>
+            <span class="verdict-pill ${escapeHtml(item.sevClass)}">${escapeHtml(item.severity)}</span>
           </div>
-          <div class="diff-line ${item.codeClass}">${item.code}</div>
+          <div class="diff-line ${escapeHtml(item.codeClass)}">${escapeHtml(item.code)}</div>
           <div class="diff-comment-body">
-            <p>${item.note}</p>
+            <p>${escapeHtml(item.note)}</p>
           </div>
         </div>`
         )
@@ -213,21 +228,21 @@ remote_id = 70412981 -> reconcile, skip POST`,
     simOut.innerHTML = `
       <div class="sim-code">
         <div class="sim-code-bar">
-          <span>${s.file}</span>
-          <span class="verdict-pill ${s.badgeClass}">${s.badge}</span>
+          <span>${escapeHtml(s.file)}</span>
+          <span class="verdict-pill ${escapeHtml(s.badgeClass)}">${escapeHtml(s.badge)}</span>
         </div>
-        <pre>${s.code.replace(/</g, "&lt;").replace(/>/g, "&gt;")}</pre>
+        <pre>${escapeHtml(s.code)}</pre>
       </div>
       <div class="sim-outcome">
-        <h3>${s.title}</h3>
-        <p>${s.summary}</p>
+        <h3>${escapeHtml(s.title)}</h3>
+        <p>${escapeHtml(s.summary)}</p>
         <div class="sim-facts">
           ${s.facts
             .map(
               ([k, v]) => `
             <div class="sim-fact">
-              <span class="sim-fact-label">${k}</span>
-              <span class="sim-fact-val">${v}</span>
+              <span class="sim-fact-label">${escapeHtml(k)}</span>
+              <span class="sim-fact-val">${escapeHtml(v)}</span>
             </div>`
             )
             .join("")}
@@ -297,11 +312,11 @@ remote_id = 70412981 -> reconcile, skip POST`,
     if (!l || !archDetail) return;
     archDetail.innerHTML = `
       <div>
-        <h3>${l.title}</h3>
-        <p>${l.desc}</p>
+        <h3>${escapeHtml(l.title)}</h3>
+        <p>${escapeHtml(l.desc)}</p>
       </div>
       <div class="model-strip">
-        ${l.rows.map(([k, v]) => `<div class="model-row"><span>${k}</span><span>${v}</span></div>`).join("")}
+        ${l.rows.map(([k, v]) => `<div class="model-row"><span>${escapeHtml(k)}</span><span>${escapeHtml(v)}</span></div>`).join("")}
       </div>
     `;
   }

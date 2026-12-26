@@ -511,6 +511,8 @@ class GitHubClient:
         effective_event = enforce_publication_mode(
             review.event,
             self.settings.publication_mode,
+            allow_blocking=self.settings.publication_mode in {"blocking", "approval"},
+            allow_auto_approve=self.settings.publication_mode == "approval",
         )
         if effective_event is None:
             self.logger.info(

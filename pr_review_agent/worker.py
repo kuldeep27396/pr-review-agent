@@ -110,7 +110,15 @@ async def _amain() -> None:
     settings = get_settings()
     if not settings.database_url:
         raise RuntimeError("DATABASE_URL is required to run pr_review_agent.worker")
+    from pr_review_agent.jobs import PostgresJobStore
+    from pr_review_agent.publication import PostgresPublicationStore
+
     ctx = AppContext(settings)
+    if isinstance(ctx.job_store, PostgresJobStore):
+        await ctx.job_store.open()
+        pg_pub_store = PostgresPublicationStore(ctx.job_store._pool)
+        ctx.publication_store = pg_pub_store
+        ctx.publisher.store = pg_pub_store
     worker = ReviewWorker(
         ctx,
         lease_seconds=settings.worker_lease_seconds,

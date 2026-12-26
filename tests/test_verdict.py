@@ -1,7 +1,7 @@
 import json
 import logging
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 from pr_review_agent.config import Settings
 from pr_review_agent.diff import build_manifest
@@ -310,7 +310,9 @@ class VerdictTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_github_client_post_review_enforces_advisory_mode(self):
         client = GitHubClient(_settings(publication_mode="advisory"), logging.getLogger("gh-test"))
-        client._installation_request = AsyncMock()
+        fake_response = MagicMock()
+        fake_response.json.return_value = {"id": 42}
+        client._installation_request = AsyncMock(return_value=fake_response)
         try:
             from pr_review_agent.models import ReviewOutput
 

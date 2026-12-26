@@ -335,7 +335,12 @@ class Publisher:
         emergency_off_check: Any = None,
     ) -> PublicationReceipt:
         op_id = make_operation_id(run_id, kind, target_key)
-        guarded_event = enforce_publication_mode(decision.github_event, publication_mode)
+        guarded_event = enforce_publication_mode(
+            decision.github_event,
+            publication_mode,
+            allow_blocking=publication_mode in {"blocking", "approval"},
+            allow_auto_approve=publication_mode == "approval",
+        )
         intent = await self.store.get_or_create_intent(
             PublicationIntent(
                 operation_id=op_id,

@@ -82,7 +82,7 @@ class Settings(BaseSettings):
     max_concurrent_per_installation: int = Field(
         default=2, ge=1, validation_alias="MAX_CONCURRENT_PER_INSTALLATION"
     )
-    publication_mode: Literal["off", "shadow", "advisory"] = Field(
+    publication_mode: Literal["off", "shadow", "advisory", "blocking", "approval"] = Field(
         default="advisory",
         validation_alias="PUBLICATION_MODE",
     )

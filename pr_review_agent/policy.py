@@ -10,8 +10,9 @@ from pr_review_agent.config import Settings, parse_repo_config
 
 CoverageStatus = Literal["complete", "partial", "none"]
 Recommendation = Literal["incomplete", "no_findings", "attention", "blocked", "skipped"]
-PublicationMode = Literal["off", "shadow", "advisory"]
+PublicationMode = Literal["off", "shadow", "advisory", "blocking", "approval"]
 GitHubReviewEvent = Literal["APPROVE", "COMMENT", "REQUEST_CHANGES"]
+GovernedAction = Literal["review", "rerun", "dismiss", "policy_change", "replay", "override", "delete"]
 
 _PUBLICATION_RANK: dict[str, int] = {"off": 0, "shadow": 1, "advisory": 2, "blocking": 3, "approval": 4}
 _TIGHTENABLE_CAPS = (
@@ -30,9 +31,97 @@ class EffectivePolicy(BaseModel):
     base_sha: str
     policy_version: str
     settings: Settings
+    installation_id: int = 0
+    allowed_repositories: tuple[str, ...] = ()
+    allowed_fallback_providers: tuple[str, ...] = ()
     allow_blocking: bool = False
     allow_auto_approve: bool = False
     source_layers: list[str] = Field(default_factory=list)
+
+
+class Authorization(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    allowed: bool
+    reason: str
+    action: str
+    actor_login: str
+    scope_key: str
+
+
+class AuditRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    installation_id: int
+    repository_id: str
+    pr_number: int = 0
+    actor_login: str
+    action: str
+    policy_version: str = ""
+    engine_version: str = "2.0.0"
+    run_id: str | None = None
+    remote_review_id: str | None = None
+    allowed: bool = True
+    reason: str = ""
+    details: dict[str, Any] = Field(default_factory=dict)
+
+
+def authorize_action(
+    scope: Any,
+    actor: Any,
+    action: GovernedAction,
+    policy: EffectivePolicy,
+) -> Authorization:
+    """Enforce verified installation/repository scope and actor authority."""
+    inst_id = int(getattr(scope, "installation_id", -1))
+    repo_id = str(getattr(scope, "repository_id", ""))
+    pr_number = int(getattr(scope, "pr_number", 0))
+    scope_key = f"{inst_id}:{repo_id}:{pr_number}"
+    login = str(getattr(actor, "login", "unknown"))
+    actor_inst = getattr(actor, "installation_id", None)
+    authorized = bool(getattr(actor, "authorized", False))
+
+    if policy.installation_id and inst_id != policy.installation_id:
+        return Authorization(
+            allowed=False,
+            reason="scope installation does not match authorized policy installation",
+            action=action,
+            actor_login=login,
+            scope_key=scope_key,
+        )
+    if actor_inst is not None and int(actor_inst) != inst_id:
+        return Authorization(
+            allowed=False,
+            reason="actor installation outside target scope",
+            action=action,
+            actor_login=login,
+            scope_key=scope_key,
+        )
+    if policy.allowed_repositories and repo_id not in policy.allowed_repositories:
+        return Authorization(
+            allowed=False,
+            reason="repository outside tenant allowlist",
+            action=action,
+            actor_login=login,
+            scope_key=scope_key,
+        )
+
+    privileged = {"dismiss", "policy_change", "replay", "override", "delete", "rerun"}
+    if action in privileged and not authorized:
+        return Authorization(
+            allowed=False,
+            reason=f"actor {login!r} lacks authority for {action}",
+            action=action,
+            actor_login=login,
+            scope_key=scope_key,
+        )
+    return Authorization(
+        allowed=True,
+        reason="authorized",
+        action=action,
+        actor_login=login,
+        scope_key=scope_key,
+    )
 
 
 def resolve_policy(
@@ -97,13 +186,17 @@ def resolve_policy(
         if hasattr(scope, "installation_id")
         else str(scope)
     )
+    allow_blocking = effective.publication_mode in {"blocking", "approval"}
+    allow_auto_approve = effective.publication_mode == "approval"
     return EffectivePolicy(
         scope_key=scope_key,
         base_sha=base_sha,
         policy_version=policy_version,
         settings=effective,
-        allow_blocking=False,
-        allow_auto_approve=False,
+        installation_id=int(getattr(scope, "installation_id", 0)),
+        allowed_fallback_providers=tuple(effective.allowed_fallback_providers),
+        allow_blocking=allow_blocking,
+        allow_auto_approve=allow_auto_approve,
         source_layers=layers,
     )
 
@@ -174,6 +267,10 @@ def enforce_publication_mode(
     if event is None or mode in ("off", "shadow"):
         return None
     if mode == "advisory":
+        return "COMMENT"
+    if mode == "blocking":
+        if event == "REQUEST_CHANGES" and allow_blocking:
+            return "REQUEST_CHANGES"
         return "COMMENT"
     if event == "REQUEST_CHANGES" and not allow_blocking:
         return "COMMENT"

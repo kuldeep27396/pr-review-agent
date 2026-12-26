@@ -169,12 +169,14 @@ def reconcile(
     removed_paths: set[str] | None = None,
     renamed_map: dict[str, str] | None = None,
     resolved_fingerprints: set[str] | None = None,
+    resolution_details: dict[str, dict[str, Any]] | None = None,
 ) -> Reconciliation:
     """Reconcile prior PR findings with new task outcomes across commits."""
     now = datetime.now(timezone.utc)
     removed = removed_paths or set()
     renames = renamed_map or {}
     explicitly_resolved = resolved_fingerprints or set()
+    res_details = resolution_details or {}
     reverse_renames = {new_p: old_p for old_p, new_p in renames.items()}
     scope = snapshot.scope
     repo_id = str(scope.repository_id)
@@ -322,7 +324,7 @@ def reconcile(
                 prev.updated_at = now
                 updated_findings.append(prev)
                 resolved_findings.append(prev)
-                _emit(prev, "resolved", "explicitly verified resolved in current implementation")
+                _emit(prev, "resolved", "explicitly verified resolved in current implementation", details=res_details.get(fp))
                 continue
             # Never close a prior finding purely from omission on a completed task.
             prev.status = "needs_verification"
@@ -332,6 +334,14 @@ def reconcile(
             carried_findings.append(prev)
             verification_requests.append(prev.finding_id)
             _emit(prev, "needs_verification", "prior finding omitted without explicit fix evidence")
+            continue
+
+        # Preserve needs_verification across unrelated pushes without fabricating a new observation.
+        if prev.status == "needs_verification":
+            suppress_inline.add(fp)
+            updated_findings.append(prev)
+            carried_findings.append(prev)
+            verification_requests.append(prev.finding_id)
             continue
 
         # Unrelated change (e.g., R06 commit B modified b.py while defect is in a.py):

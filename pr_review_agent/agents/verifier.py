@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
+from pydantic import BaseModel, ConfigDict, Field
 from pydantic_ai import Agent, UsageLimits
 
-from pr_review_agent.findings import make_fingerprint
+from pr_review_agent.findings import StoredFinding, make_fingerprint
 from pr_review_agent.harness import (
     FindingCandidateV2,
     ReviewDeps,
@@ -17,6 +18,86 @@ from pr_review_agent.verification import (
     parse_primary_location,
     verify_evidence_locally,
 )
+
+
+class PriorFindingCheckVerdict(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["fixed", "present", "unknown"]
+    reason: str
+    start_line: int = Field(default=1, ge=1)
+    end_line: int = Field(default=1, ge=1)
+    quote: str = ""
+
+
+def validate_prior_finding_check(verdict: PriorFindingCheckVerdict, file_content: str) -> bool:
+    if verdict.status == "unknown":
+        return True
+    if not file_content:
+        return False
+    lines = file_content.splitlines()
+    if verdict.end_line < verdict.start_line or verdict.end_line > len(lines):
+        return False
+    quote = (verdict.quote or "").strip()
+    if not quote:
+        return False
+    span = "\n".join(lines[verdict.start_line - 1 : verdict.end_line])
+    return quote in span
+
+
+PRIOR_FINDING_CHECK_INSTRUCTIONS = """
+You are verifying whether a prior review finding is fixed, still present, or unknown in the current file head.
+Reply strictly with status (fixed | present | unknown), reason, start_line, end_line, and an exact quote from the numbered lines.
+If you cannot prove fixed or still present from the shown code, return unknown.
+""".strip()
+
+
+async def verify_prior_finding(
+    finding: StoredFinding,
+    file_content: str,
+    *,
+    deps: ReviewDeps,
+    model: Any,
+) -> PriorFindingCheckVerdict:
+    if not file_content:
+        return PriorFindingCheckVerdict(status="unknown", reason="missing current file content")
+    numbered = "\n".join(f"{idx}: {line}" for idx, line in enumerate(file_content.splitlines()[:400], start=1))
+    prompt = (
+        f"Prior review finding:\n"
+        f"- Path: {finding.primary_path}\n"
+        f"- Symbol: {finding.canonical_symbol}\n"
+        f"- Root cause: {finding.root_cause}\n"
+        f"- First seen: {finding.first_seen_sha}\n\n"
+        f"Current pinned head file ({finding.primary_path}):\n{numbered}"
+    )
+    verify_deps = ReviewDeps(
+        scope=deps.scope,
+        snapshot=deps.snapshot,
+        budget=deps.budget,
+        allowed_providers=deps.allowed_providers,
+        pinned_sources=deps.pinned_sources,
+        source_reader=deps.source_reader,
+        trace_events=deps.trace_events,
+        is_verification=True,
+    )
+    agent = Agent(
+        model,
+        name="prior_finding_verifier",
+        deps_type=ReviewDeps,
+        output_type=PriorFindingCheckVerdict,
+        instructions=PRIOR_FINDING_CHECK_INSTRUCTIONS,
+        retries=1,
+        capabilities=[build_telemetry_hooks(verify_deps)],
+    )
+    try:
+        res = await agent.run(prompt, deps=verify_deps, usage_limits=UsageLimits(request_limit=2))
+        verdict: PriorFindingCheckVerdict = res.output
+        if not validate_prior_finding_check(verdict, file_content):
+            return PriorFindingCheckVerdict(status="unknown", reason="invalid line range or quote")
+        return verdict
+    except Exception:
+        verify_deps.record_trace("prior_finding_check_failed")
+        return PriorFindingCheckVerdict(status="unknown", reason="verification check failed")
 
 VERIFIER_INSTRUCTIONS = """
 You are an independent adversarial code review verifier.

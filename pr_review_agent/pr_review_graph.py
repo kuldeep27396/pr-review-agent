@@ -911,6 +911,133 @@ def build_pr_review_graph(
             removed_paths=removed_paths,
             renamed_map=renamed_map,
         )
+
+        # Actively verify omitted prior findings against current pinned head content on the active engine.
+        if reconciliation.verification_requests and prior_findings:
+            import json
+
+            from pr_review_agent.agents.verifier import (
+                PriorFindingCheckVerdict,
+                validate_prior_finding_check,
+                verify_prior_finding,
+            )
+            from pr_review_agent.harness import ReviewDeps, SharedRunBudget
+
+            prior_by_id = {f.finding_id: f for f in prior_findings}
+            completed_outcome_by_path = {
+                o.path: o for o in task_outcomes if o.status == "completed"
+            }
+            content_by_path = {f.path: f.content for f in files if f.content}
+            resolved_fps: set[str] = set()
+            resolution_details: dict[str, dict[str, Any]] = {}
+            reobserved_any = False
+
+            pai_deps: ReviewDeps | None = None
+            pai_model: Any = None
+            if effective_settings.review_engine == "pydantic_ai":
+                base_rev = snapshot.merge_base_sha or snapshot.base_sha
+                pinned_sources: dict[tuple[str, str], str] = {}
+                for cf in files:
+                    if snapshot.head_sha and cf.content:
+                        pinned_sources[(snapshot.head_sha, cf.path)] = cf.content
+                    if base_rev and cf.base_content:
+                        pinned_sources[(base_rev, cf.path)] = cf.base_content
+                pai_deps = ReviewDeps(
+                    scope=scope,
+                    snapshot=snapshot,
+                    budget=SharedRunBudget(max_model_attempts=4, max_tool_attempts=4, reserved_for_verification=4),
+                    allowed_providers=(effective_settings.llm_provider,) + tuple(effective_settings.allowed_fallback_providers),
+                    pinned_sources=pinned_sources,
+                )
+                pai_model = _resolve_pydantic_ai_model(effective_settings)
+
+            for fid in dict.fromkeys(reconciliation.verification_requests):
+                pf = prior_by_id.get(fid)
+                if pf is None or pf.status in {"resolved", "dismissed"}:
+                    continue
+                curr_path = renamed_map.get(pf.primary_path, pf.primary_path)
+                outcome = completed_outcome_by_path.get(curr_path)
+                file_content = content_by_path.get(curr_path, "")
+                if outcome is None or not file_content:
+                    continue
+                if effective_settings.review_engine == "pydantic_ai" and pai_deps is not None:
+                    verdict = await verify_prior_finding(pf, file_content, deps=pai_deps, model=pai_model)
+                else:
+                    numbered = "\n".join(
+                        f"{idx}: {line}" for idx, line in enumerate(file_content.splitlines()[:400], start=1)
+                    )
+                    messages = [
+                        {
+                            "role": "system",
+                            "content": (
+                                "Verify whether the prior review finding is fixed, still present, or unknown in the "
+                                "current pinned head file. Respond with JSON only: "
+                                '{"status":"fixed|present|unknown","reason":"...","start_line":1,"end_line":1,"quote":"exact line text"}'
+                            ),
+                        },
+                        {
+                            "role": "user",
+                            "content": (
+                                f"Prior finding:\n"
+                                f"- Path: {curr_path}\n"
+                                f"- Symbol: {pf.canonical_symbol}\n"
+                                f"- Root cause: {pf.root_cause}\n\n"
+                                f"Current pinned head file ({curr_path}):\n{numbered}"
+                            ),
+                        },
+                    ]
+                    try:
+                        raw = await llm_client.chat(
+                            messages,
+                            temperature=0.0,
+                            max_tokens=300,
+                            model=effective_settings.review_model,
+                            metadata={"role": "prior_finding_check", "path": curr_path},
+                        )
+                        raw_block = review_service._extract_json_block(raw)
+                        parsed = json.loads(raw_block) if raw_block is not None else None
+                        verdict = PriorFindingCheckVerdict.model_validate(parsed) if isinstance(parsed, dict) else PriorFindingCheckVerdict(status="unknown", reason="malformed response")
+                        if not validate_prior_finding_check(verdict, file_content):
+                            verdict = PriorFindingCheckVerdict(status="unknown", reason="invalid line range or quote")
+                    except Exception:
+                        verdict = PriorFindingCheckVerdict(status="unknown", reason="verification check failed")
+
+                if verdict.status == "fixed" and validate_prior_finding_check(verdict, file_content):
+                    resolved_fps.add(pf.fingerprint)
+                    resolution_details[pf.fingerprint] = {
+                        "commit_sha": snapshot.head_sha,
+                        "path": curr_path,
+                        "start_line": verdict.start_line,
+                        "end_line": verdict.end_line,
+                        "reason": verdict.reason,
+                    }
+                elif verdict.status == "present" and validate_prior_finding_check(verdict, file_content):
+                    outcome.candidates.append(
+                        FindingCandidate(
+                            category=pf.category,
+                            severity=pf.severity,
+                            canonical_symbol=pf.canonical_symbol,
+                            root_cause=pf.root_cause,
+                            primary_path=curr_path,
+                            display_line=verdict.start_line,
+                            evidence_anchors=[curr_path],
+                            verified=True,
+                            message=verdict.reason or pf.root_cause,
+                        )
+                    )
+                    reobserved_any = True
+
+            if resolved_fps or reobserved_any:
+                reconciliation = reconcile(
+                    prior_findings,
+                    task_outcomes,
+                    snapshot,
+                    removed_paths=removed_paths,
+                    renamed_map=renamed_map,
+                    resolved_fingerprints=resolved_fps,
+                    resolution_details=resolution_details,
+                )
+
         await findings_repo.save_reconciliation(scope, reconciliation)
 
         # Incorporate carried blockers / unresolved findings and RE-RENDER the full summary table.

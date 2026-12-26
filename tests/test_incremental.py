@@ -387,6 +387,14 @@ class IncrementalFindingsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(stored), 6)
         self.assertTrue(all(f.status == "needs_verification" for f in stored))
 
+    def test_h7_prior_check_order_rotates_with_head(self):
+        from pr_review_agent.pr_review_graph import _prior_check_order
+
+        ids = [f"f{i}" for i in range(6)]
+        firsts = {_prior_check_order(ids, seed)[0] for seed in ("A", "B", "C", "D", "E", "F")}
+        self.assertGreater(len(firsts), 1)
+        self.assertEqual(_prior_check_order(ids, "A"), _prior_check_order(ids, "A"))
+
 
 if __name__ == "__main__":
     unittest.main()

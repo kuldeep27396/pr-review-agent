@@ -17,6 +17,13 @@ from pr_review_agent.findings import (
 )
 
 _MAX_PRIOR_CHECKS_PER_RUN = 5
+
+
+def _prior_check_order(finding_ids: list[str], seed: str) -> list[str]:
+    if len(finding_ids) <= 1:
+        return finding_ids
+    offset = sum(seed.encode()) % len(finding_ids)
+    return finding_ids[offset:] + finding_ids[:offset]
 from pr_review_agent.github import GitHubClient
 from pr_review_agent.llm import LLMClient
 from pr_review_agent.models import (
@@ -966,6 +973,7 @@ def build_pr_review_graph(
 
             from pr_review_agent.agents.verifier import (
                 PriorFindingCheckVerdict,
+                prior_finding_window,
                 validate_prior_finding_check,
                 verify_prior_finding,
             )
@@ -1000,7 +1008,7 @@ def build_pr_review_graph(
                 pai_model = _resolve_pydantic_ai_model(effective_settings)
 
             prior_checks_done = 0
-            for fid in dict.fromkeys(reconciliation.verification_requests):
+            for fid in _prior_check_order(list(dict.fromkeys(reconciliation.verification_requests)), snapshot.head_sha):
                 if prior_checks_done >= _MAX_PRIOR_CHECKS_PER_RUN:
                     break
                 pf = prior_by_id.get(fid)
@@ -1012,12 +1020,11 @@ def build_pr_review_graph(
                 if outcome is None or not file_content:
                     continue
                 prior_checks_done += 1
+                numbered, shown_start, shown_end = prior_finding_window(file_content, pf.display_line)
+                shown = (shown_start, shown_end)
                 if effective_settings.review_engine == "pydantic_ai" and pai_deps is not None:
                     verdict = await verify_prior_finding(pf, file_content, deps=pai_deps, model=pai_model)
                 else:
-                    numbered = "\n".join(
-                        f"{idx}: {line}" for idx, line in enumerate(file_content.splitlines(), start=1)
-                    )
                     messages = [
                         {
                             "role": "system",
@@ -1049,12 +1056,12 @@ def build_pr_review_graph(
                         raw_block = review_service._extract_json_block(raw)
                         parsed = json.loads(raw_block) if raw_block is not None else None
                         verdict = PriorFindingCheckVerdict.model_validate(parsed) if isinstance(parsed, dict) else PriorFindingCheckVerdict(status="unknown", reason="malformed response")
-                        if not validate_prior_finding_check(verdict, file_content):
+                        if not validate_prior_finding_check(verdict, file_content, shown=shown):
                             verdict = PriorFindingCheckVerdict(status="unknown", reason="invalid line range or quote")
                     except Exception:
                         verdict = PriorFindingCheckVerdict(status="unknown", reason="verification check failed")
 
-                if verdict.status == "fixed" and validate_prior_finding_check(verdict, file_content):
+                if verdict.status == "fixed" and validate_prior_finding_check(verdict, file_content, shown=shown):
                     resolved_fps.add(pf.fingerprint)
                     resolution_details[pf.fingerprint] = {
                         "commit_sha": snapshot.head_sha,
@@ -1063,7 +1070,7 @@ def build_pr_review_graph(
                         "end_line": verdict.end_line,
                         "reason": verdict.reason,
                     }
-                elif verdict.status == "present" and validate_prior_finding_check(verdict, file_content):
+                elif verdict.status == "present" and validate_prior_finding_check(verdict, file_content, shown=shown):
                     outcome.candidates.append(
                         FindingCandidate(
                             category=pf.category,

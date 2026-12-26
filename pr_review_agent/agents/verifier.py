@@ -30,16 +30,38 @@ class PriorFindingCheckVerdict(BaseModel):
     quote: str = ""
 
 
-def validate_prior_finding_check(verdict: PriorFindingCheckVerdict, file_content: str) -> bool:
+_PRIOR_WINDOW_RADIUS = 40
+
+
+def prior_finding_window(file_content: str, display_line: int) -> tuple[str, int, int]:
+    """Numbered source around the finding. Line numbers match the file, not the window."""
+    lines = file_content.splitlines()
+    if not lines:
+        return "", 1, 0
+    center = min(max(display_line, 1), len(lines))
+    start = max(1, center - _PRIOR_WINDOW_RADIUS)
+    end = min(len(lines), center + _PRIOR_WINDOW_RADIUS)
+    numbered = "\n".join(f"{idx}: {lines[idx - 1]}" for idx in range(start, end + 1))
+    return numbered, start, end
+
+
+def validate_prior_finding_check(
+    verdict: PriorFindingCheckVerdict,
+    file_content: str,
+    *,
+    shown: tuple[int, int] | None = None,
+) -> bool:
     if verdict.status == "unknown":
         return True
     if not file_content:
         return False
     lines = file_content.splitlines()
     if (
-        verdict.end_line < verdict.start_line
+        verdict.start_line > len(lines)
+        or verdict.end_line < verdict.start_line
         or verdict.end_line > len(lines)
         or verdict.end_line - verdict.start_line + 1 > 20
+        or (shown is not None and (verdict.start_line < shown[0] or verdict.end_line > shown[1]))
     ):
         return False
     quote = (verdict.quote or "").strip()
@@ -51,7 +73,8 @@ def validate_prior_finding_check(verdict: PriorFindingCheckVerdict, file_content
 
 PRIOR_FINDING_CHECK_INSTRUCTIONS = """
 You are verifying whether a prior review finding is fixed, still present, or unknown in the current file head.
-Reply strictly with status (fixed | present | unknown), reason, start_line, end_line, and an exact quote from the numbered lines.
+Reply with status (fixed | present | unknown), reason, start_line, end_line, and an exact quote of the source text.
+Use the displayed line numbers, but do not include those numbers in the quote.
 If you cannot prove fixed or still present from the shown code, return unknown.
 """.strip()
 
@@ -65,7 +88,7 @@ async def verify_prior_finding(
 ) -> PriorFindingCheckVerdict:
     if not file_content:
         return PriorFindingCheckVerdict(status="unknown", reason="missing current file content")
-    numbered = "\n".join(f"{idx}: {line}" for idx, line in enumerate(file_content.splitlines(), start=1))
+    numbered, shown_start, shown_end = prior_finding_window(file_content, finding.display_line)
     prompt = (
         f"Prior review finding:\n"
         f"- Path: {finding.primary_path}\n"
@@ -96,7 +119,7 @@ async def verify_prior_finding(
     try:
         res = await agent.run(prompt, deps=verify_deps, usage_limits=UsageLimits(request_limit=2))
         verdict: PriorFindingCheckVerdict = res.output
-        if not validate_prior_finding_check(verdict, file_content):
+        if not validate_prior_finding_check(verdict, file_content, shown=(shown_start, shown_end)):
             return PriorFindingCheckVerdict(status="unknown", reason="invalid line range or quote")
         return verdict
     except Exception:

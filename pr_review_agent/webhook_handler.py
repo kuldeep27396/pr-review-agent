@@ -269,8 +269,10 @@ class WebhookHandler:
                     receipt.run_id,
                 )
                 drained = await self.context.job_store.drain_evicted_run_ids()
-                if isinstance(self.context.task_store, InMemoryTaskResultStore):
-                    await self.context.task_store.evict_runs(evicted | drained)
+                # Keep this run's task rows too. A redelivery reuses the run ID; a fresh
+                # analysis could contradict the review already posted.
+                if drained and isinstance(self.context.task_store, InMemoryTaskResultStore):
+                    await self.context.task_store.evict_runs(drained)
                 if drained and isinstance(self.context.publication_store, InMemoryPublicationStore):
                     await self.context.publication_store.evict_runs(drained)
             return JSONResponse({"status": "error", "reason": "processing failed"}, status_code=500)

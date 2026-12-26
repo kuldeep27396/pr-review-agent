@@ -1183,6 +1183,8 @@ class PR32ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
             quote="\n".join(f"line {i}" for i in range(1, 101)),
         )
         self.assertFalse(validate_prior_finding_check(wide, content))
+        outside = PriorFindingCheckVerdict(status="fixed", reason="r", start_line=1, end_line=1, quote="line 1")
+        self.assertFalse(validate_prior_finding_check(outside, content, shown=(450, 450)))
 
     async def test_h2_failed_inline_rerun_keeps_published_review_intent(self):
         from pr_review_agent.models import GitHubIssueComment
@@ -1234,6 +1236,9 @@ class PR32ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(r2.status_code, 200)
             ctx.github_client.post_review.assert_awaited_once()
             ctx.github_client.post_issue_comment.assert_awaited_once()
+            # Retry reuses the saved analysis: one extra call for the answer, not a second review.
+            self.assertEqual(ctx.llm_client.chat.await_count, 4)
+            self.assertIn("Safe.", ctx.llm_client.chat.await_args.kwargs["messages"][1]["content"])
         finally:
             await ctx.close()
 

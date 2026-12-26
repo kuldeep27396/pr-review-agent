@@ -66,8 +66,8 @@ jobs:
           cache: "pip"
       - name: Install dependencies
         run: pip install -r requirements.txt "pydantic-evals>=2.0.0,<3.0.0"
-      - name: Run durable job tests against PostgreSQL
+      - name: Run durable job and recovery tests against PostgreSQL
         env:
           TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/pr_review_agent_test
           REQUIRE_TEST_DATABASE: "1"
-        run: python -m unittest discover -s tests -p 'test_jobs.py' -v
+        run: PYTHONPATH=tests python -m unittest -v test_jobs test_postgres_recovery

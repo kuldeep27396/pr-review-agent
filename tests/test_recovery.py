@@ -294,6 +294,123 @@ class RecoveryAndReconciliationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rev_rcpt.state, "published")
         self.assertEqual(rep_rcpt.state, "published")
 
+    async def test_f8_cancel_at_verifier_saves_specialists_and_verifier_timeout_remains_incomplete(self):
+        import asyncio
+        from pydantic_ai.messages import ModelResponse, ToolCallPart
+        from pydantic_ai.models.function import FunctionModel
+
+        settings = _settings(review_engine="pydantic_ai", publication_mode="approval")
+        task_store = InMemoryTaskResultStore()
+        specialist_calls = 0
+        verifier_calls = 0
+        fail_verifier = True
+
+        def make_model():
+            def fn(messages, info):
+                nonlocal specialist_calls, verifier_calls
+                prompt = str(messages)
+                tool_name = info.output_tools[0].name if getattr(info, "output_tools", None) else "final_result"
+                if "Claim:" in prompt and "Evidence:" in prompt:
+                    verifier_calls += 1
+                    if fail_verifier:
+                        raise TimeoutError("verifier timeout")
+                    return ModelResponse(
+                        parts=[
+                            ToolCallPart(
+                                tool_name=tool_name,
+                                args={
+                                    "status": "confirmed",
+                                    "reason": "Verified bug.",
+                                    "evidence_refs": [
+                                        {"repository_id": "owner/repo", "commit_sha": "head-A", "path": "a.py", "start_line": 1, "end_line": 1, "quote": "x = 1 / 0"}
+                                    ],
+                                },
+                            )
+                        ]
+                    )
+                specialist_calls += 1
+                is_testing = "test gap" in prompt.lower()
+                cands = []
+                if not is_testing:
+                    cands.append(
+                        {
+                            "category": "bug",
+                            "severity": "high",
+                            "affected_symbol": "x",
+                            "primary_location": "a.py:1",
+                            "attribution": "introduced",
+                            "trigger": "import",
+                            "expected": "safe",
+                            "actual": "div by zero",
+                            "impact": "crash",
+                            "suggested_fix": "use 2",
+                            "regression_test": "test import",
+                            "evidence_refs": [
+                                {"repository_id": "owner/repo", "commit_sha": "head-A", "path": "a.py", "start_line": 1, "end_line": 1, "quote": "x = 1 / 0"}
+                            ],
+                        }
+                    )
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name=tool_name,
+                            args={"summary": "Checked.", "candidates": cands, "limitations": [], "refused": False},
+                        )
+                    ]
+                )
+
+            return FunctionModel(fn)
+
+        def make_gh():
+            gh = AsyncMock()
+            gh.get_installation_token.return_value = "tok"
+            gh.get_pull_request.return_value = PullRequestContext(
+                number=7, title="PR", body="", html_url="https://x", base_sha="base-1", merge_base_sha="base-1", head_sha="head-A", head_ref="feat", state="open"
+            )
+            gh.get_repo_config_text.return_value = None
+            change = GitHubChangedFile(filename="a.py", status="modified", additions=1, deletions=1, changes=2, patch="@@ -1 +1 @@\n-x = 1\n+x = 1 / 0\n")
+            gh.get_review_manifest.return_value = (
+                build_manifest(_snapshot(), [change], settings),
+                [ChangedFile(path="a.py", status="modified", additions=1, deletions=1, patch=change.patch, content="x = 1 / 0\n", base_content="x = 1\n")],
+            )
+            gh.list_reviews.return_value = []
+            gh.post_review.return_value = 88
+            return gh
+
+        # Worker A: verifier times out and pre-write lookup fails before publishing.
+        gh_a = make_gh()
+        gh_a.list_reviews.side_effect = TimeoutError("pre-write lookup failed")
+        g_a = build_pr_review_graph(settings, gh_a, AsyncMock(), logging.getLogger("f8a"), task_store=task_store, pydantic_ai_model=make_model())
+        with self.assertRaises(TimeoutError):
+            await g_a.ainvoke(initial_state_from_payload(_payload(), "f8-run", run_id="f8-run"))
+        rows_after_a = await task_store.get_all("f8-run")
+        completed_specialist_ids = {k for k in rows_after_a if k.startswith(("functional:", "testing:"))}
+        self.assertEqual(len(completed_specialist_ids), 2, f"Expected 2 saved specialists, got {list(rows_after_a.keys())}")
+        spec_before = specialist_calls
+        ver_before = verifier_calls
+
+        # Worker B: verifier still fails -> MUST NOT repeat specialists, MUST retry verifier, MUST NOT approve.
+        gh_b = make_gh()
+        g_b = build_pr_review_graph(settings, gh_b, AsyncMock(), logging.getLogger("f8b"), task_store=task_store, pydantic_ai_model=make_model())
+        await g_b.ainvoke(initial_state_from_payload(_payload(), "f8-run", run_id="f8-run"))
+        self.assertEqual(specialist_calls, spec_before)
+        self.assertGreater(verifier_calls, ver_before)
+        retried_review = gh_b.post_review.await_args.args[3]
+        self.assertNotEqual(retried_review.event, "APPROVE")
+        self.assertEqual(retried_review.recommendation, "incomplete")
+
+        # Worker C: verifier now succeeds -> confirms blocker without repeating specialists.
+        fail_verifier = False
+        gh_c = make_gh()
+        g_c = build_pr_review_graph(settings, gh_c, AsyncMock(), logging.getLogger("f8c"), task_store=task_store, publication_store=InMemoryPublicationStore(), pydantic_ai_model=make_model())
+        await g_c.ainvoke(initial_state_from_payload(_payload(), "f8-run", run_id="f8-run"))
+        self.assertEqual(specialist_calls, spec_before)
+        recovered_review = gh_c.post_review.await_args.args[3]
+        self.assertEqual((recovered_review.event, recovered_review.recommendation), ("REQUEST_CHANGES", "blocked"))
+
+        # Check unused asyncio import harmlessly referenced if needed.
+        self.assertIsNotNone(asyncio)
+
 
 if __name__ == "__main__":
     unittest.main()

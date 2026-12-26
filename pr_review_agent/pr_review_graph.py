@@ -395,22 +395,25 @@ def build_pr_review_graph(
         effective_settings: Settings,
         files: list[ChangedFile],
         manifest: ReviewManifest | None,
+        identity: dict[str, Any],
+        prior_results: dict[str, StoredTaskResult],
     ) -> tuple[ReviewOutput, list[TaskOutcome], list[str], list[str], Any, Any, list[str]]:
         from pr_review_agent.agents.cross_file import investigate_cross_file
         from pr_review_agent.agents.functional import investigate
         from pr_review_agent.agents.testing import investigate_tests
         from pr_review_agent.agents.verifier import verify
-        from pr_review_agent.harness import ReviewDeps, SharedRunBudget
+        from pr_review_agent.harness import ReviewDeps, SharedRunBudget, TaskResult
         from pr_review_agent.impact import Impact, detect_behavior_change, detect_changed_symbols, plan_context
         from pr_review_agent.planning import (
             build_specialist_graph,
             evaluate_task_completeness,
+            merge_task_results,
             plan as plan_tasks,
             select_pilot_budget,
         )
         from pr_review_agent.policy import ReviewFacts, decide
         from pr_review_agent.source import ScopedSourceReader
-        from pr_review_agent.verification import rank, render_concise_review
+        from pr_review_agent.verification import VerifiedFinding, rank, render_concise_review
 
         head_map = {f.path: f.content for f in files if f.content}
         base_map = {f.path: f.base_content for f in files if f.base_content}
@@ -502,16 +505,58 @@ def build_pr_review_graph(
                 task.source_excerpt = cf.content[: effective_settings.max_file_context_chars]
                 task.base_excerpt = cf.base_content[: effective_settings.max_file_context_chars]
 
+        async def _lease_still_active() -> bool:
+            lease = rt.leases.get(run_id)
+            if lease is not None and job_store is not None:
+                return bool(await job_store.heartbeat(lease))
+            return True
+
+        restored_task_results: list[TaskResult] = []
+        tasks_to_run = []
+        for task in planned_tasks:
+            prior = prior_results.get(task.task_id)
+            if (
+                prior is not None
+                and prior.status == "completed"
+                and prior.result_summary.get("identity") == identity
+                and "result" in prior.result_summary
+            ):
+                restored_tr = TaskResult.model_validate(prior.result_summary["result"])
+                restored_task_results.append(restored_tr)
+                shared_budget.reserved_requests += restored_tr.usage.requests
+                shared_budget.reserved_tool_calls += restored_tr.usage.tool_calls
+                await shared_budget.record_usage(
+                    input_tokens=restored_tr.usage.input_tokens,
+                    output_tokens=restored_tr.usage.output_tokens,
+                    cost_usd=restored_tr.usage.estimated_cost_usd,
+                )
+            else:
+                tasks_to_run.append(task)
+
         async def _run_task(task):
             if task.role == "cross_file":
-                return await investigate_cross_file(task, deps, model=model)
-            if task.role == "testing":
-                return await investigate_tests(task, deps, model=model)
-            return await investigate(task, deps, model=model, provider_name=effective_settings.llm_provider)
+                res = await investigate_cross_file(task, deps, model=model)
+            elif task.role == "testing":
+                res = await investigate_tests(task, deps, model=model)
+            else:
+                res = await investigate(task, deps, model=model, provider_name=effective_settings.llm_provider)
+            if res.status == "completed" and await _lease_still_active():
+                await tasks.put(
+                    StoredTaskResult(
+                        run_id=run_id,
+                        task_id=res.task_id,
+                        status="completed",
+                        result_summary={"identity": identity, "result": res.model_dump(mode="json")},
+                    )
+                )
+            return res
 
-        spec_graph = build_specialist_graph(_run_task)
-        out = await spec_graph.ainvoke({"tasks": planned_tasks, "results": []})
-        task_results = out["results"]
+        new_results: list[TaskResult] = []
+        if tasks_to_run:
+            spec_graph = build_specialist_graph(_run_task)
+            out = await spec_graph.ainvoke({"tasks": tasks_to_run, "results": []})
+            new_results = out["results"]
+        task_results = merge_task_results(restored_task_results, new_results)
         all_required_ok, missing_req, skipped_optional = evaluate_task_completeness(planned_tasks, task_results)
         task_by_id = {t.task_id: t for t in planned_tasks}
 
@@ -520,8 +565,32 @@ def build_pr_review_graph(
         for tr in task_results:
             if tr.status != "completed":
                 continue
-            for cand in tr.candidates:
-                vf = await verify(cand, ctx_bundle, deps=deps, model=model)
+            for idx, cand in enumerate(tr.candidates):
+                verify_key = f"verify:{tr.task_id}:{idx}"
+                prior_v = prior_results.get(verify_key)
+                restored_vf: VerifiedFinding | None = None
+                if (
+                    prior_v is not None
+                    and prior_v.status == "completed"
+                    and prior_v.result_summary.get("identity") == identity
+                    and "verified" in prior_v.result_summary
+                ):
+                    candidate_vf = VerifiedFinding.model_validate(prior_v.result_summary["verified"])
+                    if not candidate_vf.verifier_failed:
+                        restored_vf = candidate_vf
+                if restored_vf is not None:
+                    vf = restored_vf
+                else:
+                    vf = await verify(cand, ctx_bundle, deps=deps, model=model)
+                    if not vf.verifier_failed and await _lease_still_active():
+                        await tasks.put(
+                            StoredTaskResult(
+                                run_id=run_id,
+                                task_id=verify_key,
+                                status="completed",
+                                result_summary={"identity": identity, "verified": vf.model_dump(mode="json")},
+                            )
+                        )
                 verified_findings.append(vf)
                 if vf.verifier_failed:
                     verifier_failed = True
@@ -716,69 +785,24 @@ def build_pr_review_graph(
         engine_limitations: list[str] = []
 
         if effective_settings.review_engine == "pydantic_ai":
-            if pending_files or not restored_analyses:
-                (
-                    review,
-                    task_outcomes,
-                    new_done,
-                    new_failed,
-                    engine_facts,
-                    engine_plan,
-                    engine_limitations,
-                ) = await _run_pydantic_ai_engine(
-                    run_id=run_id,
-                    scope=scope,
-                    snapshot=snapshot,
-                    effective_settings=effective_settings,
-                    files=pending_files,
-                    manifest=manifest,
-                )
-                all_analyses = restored_analyses + review.analyses
-                completed_ids = [f"file:{a.path}" for a in restored_analyses] + new_done
-                failed_ids = new_failed
-                review = review.model_copy(update={"analyses": all_analyses})
-            else:
-                from pr_review_agent.policy import ReviewFacts, decide
-
-                all_issues = [i for a in restored_analyses for i in a.issues]
-                dec = decide(
-                    ReviewFacts(
-                        eligible_count=len(restored_analyses),
-                        completed_count=len(restored_analyses),
-                        coverage_override=manifest.coverage_status() if manifest else "complete",
-                        has_open_finding=bool(all_issues),
-                        open_high_or_critical_unverified=any(i.severity in {"high", "critical"} for i in all_issues),
-                        publication_mode=effective_settings.publication_mode,
-                        post_review_summary=effective_settings.post_review_summary,
-                    )
-                )
-                comments, overflow = review_service._build_inline_comments(restored_analyses)
-                body = review_service._compose_structured_summary(
-                    decision=dec,
-                    executive_summary=review_service._fallback_executive_summary(
-                        decision=dec,
-                        completed_analyses=restored_analyses,
-                        failed_analyses=[],
-                        skipped_analyses=[],
-                        overflow_issues=overflow,
-                        comments=comments,
-                        manifest=manifest,
-                    ),
-                    analyses=restored_analyses,
-                    overflow_issues=overflow,
-                    comments=comments,
-                    manifest=manifest,
-                )
-                review = ReviewOutput(
-                    event=dec.github_event,
-                    body=body,
-                    comments=comments,
-                    analyses=restored_analyses,
-                    coverage=dec.coverage,
-                    recommendation=dec.recommendation,
-                    reasons=dec.reasons,
-                )
-                completed_ids = [f"file:{a.path}" for a in restored_analyses]
+            (
+                review,
+                task_outcomes,
+                completed_ids,
+                failed_ids,
+                engine_facts,
+                engine_plan,
+                engine_limitations,
+            ) = await _run_pydantic_ai_engine(
+                run_id=run_id,
+                scope=scope,
+                snapshot=snapshot,
+                effective_settings=effective_settings,
+                files=files,
+                manifest=manifest,
+                identity=identity,
+                prior_results=prior_results,
+            )
         else:
             if pending_files or not restored_analyses:
                 review = await review_service.review_pull_request(
@@ -852,39 +876,41 @@ def build_pr_review_graph(
                 elif not analysis.skipped:
                     completed_ids.append(tid)
 
-        for analysis in review.analyses:
-            tid = f"file:{analysis.path}"
-            if analysis.errored:
-                status: Literal["completed", "failed", "skipped"] = "failed"
-            elif analysis.skipped:
-                status = "skipped"
-            else:
-                status = "completed"
-            await tasks.put(
-                StoredTaskResult(
-                    run_id=run_id,
-                    task_id=tid,
-                    status=status,
-                    result_summary={
-                        "identity": identity,
-                        "assessment": analysis.assessment,
-                        "summary": analysis.summary,
-                        "issue_count": len(analysis.issues),
-                        "issues": [issue.model_dump(by_alias=True) for issue in analysis.issues],
-                        "patch": analysis.patch,
-                        "error_reason": analysis.error_reason,
-                    },
+        if effective_settings.review_engine == "legacy":
+            for analysis in review.analyses:
+                tid = f"file:{analysis.path}"
+                if analysis.errored:
+                    status: Literal["completed", "failed", "skipped"] = "failed"
+                elif analysis.skipped:
+                    status = "skipped"
+                else:
+                    status = "completed"
+                await tasks.put(
+                    StoredTaskResult(
+                        run_id=run_id,
+                        task_id=tid,
+                        status=status,
+                        result_summary={
+                            "identity": identity,
+                            "assessment": analysis.assessment,
+                            "summary": analysis.summary,
+                            "issue_count": len(analysis.issues),
+                            "issues": [issue.model_dump(by_alias=True) for issue in analysis.issues],
+                            "patch": analysis.patch,
+                            "error_reason": analysis.error_reason,
+                        },
+                    )
                 )
-            )
 
-        # Preserve prior completed tasks on resume (only matching identity).
-        for tid, prior in prior_results.items():
-            if (
-                prior.status == "completed"
-                and prior.result_summary.get("identity") == identity
-                and tid not in completed_ids
-            ):
-                completed_ids.append(tid)
+            # Preserve prior completed legacy file tasks on resume (only matching identity).
+            for tid, prior in prior_results.items():
+                if (
+                    tid.startswith("file:")
+                    and prior.status == "completed"
+                    and prior.result_summary.get("identity") == identity
+                    and tid not in completed_ids
+                ):
+                    completed_ids.append(tid)
 
         # Reconcile cross-commit PR findings memory.
         prior_findings = await findings_repo.list_findings(scope)

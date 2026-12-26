@@ -5,10 +5,12 @@ import hmac
 import time
 from typing import Any
 
-from pr_review_agent.config import Settings, get_settings, parse_repo_config
+from pr_review_agent.config import Settings, get_settings
 from pr_review_agent.github import GitHubClient
 from pr_review_agent.llm import LLMClient
 from pr_review_agent.logging_utils import configure_logging
+from pr_review_agent.models import Scope
+from pr_review_agent.policy import resolve_policy
 from pr_review_agent.pr_review_graph import build_pr_review_graph
 from pr_review_agent.review import ReviewService
 
@@ -60,17 +62,28 @@ class AppContext:
         self,
         owner: str,
         repo: str,
-        ref: str,
+        base_sha: str,
         installation_token: str,
+        *,
+        installation_id: int = 0,
+        pr_number: int = 0,
+        command_options: dict[str, Any] | None = None,
     ) -> Settings:
-        repo_config_text = await self.github_client.get_repo_config_text(owner, repo, ref, installation_token)
-        if not repo_config_text:
-            return self.settings
-        try:
-            return self.settings.with_overrides(parse_repo_config(repo_config_text))
-        except Exception:
-            self.logger.exception("Failed parsing repo config owner=%s repo=%s", owner, repo)
-            return self.settings
+        repo_config_text = None
+        if base_sha:
+            repo_config_text = await self.github_client.get_repo_config_text(
+                owner, repo, base_sha, installation_token
+            )
+        policy = resolve_policy(
+            Scope(installation_id=installation_id, repository_id=f"{owner}/{repo}", pr_number=pr_number),
+            base_sha=base_sha,
+            service_settings=self.settings,
+            repo_config_text=repo_config_text,
+            command_options=command_options,
+        )
+        if "repo_base_invalid" in policy.source_layers:
+            self.logger.warning("Ignored invalid repo config owner=%s repo=%s base=%s", owner, repo, base_sha)
+        return policy.settings
 
     def create_review_service(self, settings: Settings | None = None) -> ReviewService:
         return ReviewService(settings or self.settings, self.llm_client, self.logger)

@@ -126,6 +126,7 @@ Create a GitHub App with:
 - Subscribed webhook events:
   - `Pull request`
   - `Pull request review comment`
+  - `Issue comment` (for `/staff-review` PR conversation commands)
 
 Webhook URL:
 

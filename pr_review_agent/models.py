@@ -144,6 +144,7 @@ class ReviewCommentContext(AppBaseModel):
     diff_hunk: str = ""
     line: int | None = None
     user_login: str = ""
+    in_reply_to_id: int | None = None
 
 
 class LLMReviewResponse(StrictModel):
@@ -244,6 +245,8 @@ class GitHubReviewComment(AppBaseModel):
     path: str = ""
     diff_hunk: str = ""
     line: int | None = None
+    in_reply_to_id: int | None = None
+    author_association: str | None = None
     user: GitHubAccount
 
     @field_validator("body", "path", "diff_hunk", mode="before")
@@ -260,14 +263,19 @@ class ReviewCommentWebhookPayload(AppBaseModel):
     installation: GitHubInstallation
 
 
+class GitHubIssuePullRequestRef(AppBaseModel):
+    url: str | None = None
+
+
 class GitHubIssue(AppBaseModel):
     number: int
-    pull_request: dict[str, str] | None = None
+    pull_request: GitHubIssuePullRequestRef | None = None
 
 
 class GitHubIssueComment(AppBaseModel):
     id: int
     body: str = ""
+    author_association: str | None = None
     user: GitHubAccount
 
     @field_validator("body", mode="before")

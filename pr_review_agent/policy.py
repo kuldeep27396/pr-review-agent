@@ -1,13 +1,111 @@
 from __future__ import annotations
 
-from typing import Literal
+import hashlib
+import json
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+
+from pr_review_agent.config import Settings, parse_repo_config
 
 CoverageStatus = Literal["complete", "partial", "none"]
 Recommendation = Literal["incomplete", "no_findings", "attention", "blocked", "skipped"]
 PublicationMode = Literal["off", "shadow", "advisory"]
 GitHubReviewEvent = Literal["APPROVE", "COMMENT", "REQUEST_CHANGES"]
+
+_PUBLICATION_RANK: dict[str, int] = {"off": 0, "shadow": 1, "advisory": 2, "blocking": 3, "approval": 4}
+_TIGHTENABLE_CAPS = (
+    "max_files_to_review",
+    "max_comments_per_review",
+    "max_patch_chars",
+    "max_file_context_chars",
+    "request_parallelism",
+)
+
+
+class EffectivePolicy(BaseModel):
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    scope_key: str
+    base_sha: str
+    policy_version: str
+    settings: Settings
+    allow_blocking: bool = False
+    allow_auto_approve: bool = False
+    source_layers: list[str] = Field(default_factory=list)
+
+
+def resolve_policy(
+    scope: Any,
+    base_sha: str,
+    service_settings: Settings,
+    *,
+    repo_config_text: str | None = None,
+    org_overrides: dict[str, Any] | None = None,
+    command_options: dict[str, Any] | None = None,
+) -> EffectivePolicy:
+    """Resolve effective policy strictly from trusted base revision with hard service ceilings."""
+    layers: list[str] = ["service"]
+    effective = service_settings
+
+    def _apply_layer(name: str, raw: dict[str, Any] | None) -> None:
+        nonlocal effective
+        if not raw:
+            return
+        safe_overrides = dict(raw)
+        # Never allow any lower layer to raise publication_mode above the service limit.
+        safe_overrides.pop("publication_mode", None)
+        for cap_key in _TIGHTENABLE_CAPS:
+            if cap_key in safe_overrides and safe_overrides[cap_key] is not None:
+                try:
+                    requested = int(safe_overrides[cap_key])
+                except (TypeError, ValueError):
+                    safe_overrides.pop(cap_key, None)
+                    continue
+                service_cap = getattr(service_settings, cap_key)
+                safe_overrides[cap_key] = min(service_cap, max(0 if cap_key == "max_comments_per_review" else 1, requested))
+        effective = effective.with_overrides(safe_overrides)
+        layers.append(name)
+
+    _apply_layer("org", org_overrides)
+    if repo_config_text:
+        try:
+            _apply_layer("repo_base", parse_repo_config(repo_config_text))
+        except Exception:
+            layers.append("repo_base_invalid")
+    _apply_layer("command", command_options)
+
+    fingerprint_data = {
+        "base_sha": base_sha,
+        "layers": layers,
+        "publication_mode": effective.publication_mode,
+        "max_files_to_review": effective.max_files_to_review,
+        "max_comments_per_review": effective.max_comments_per_review,
+        "include_patterns": list(effective.include_patterns),
+        "exclude_patterns": list(effective.exclude_patterns),
+        "review_simple_changes": effective.review_simple_changes,
+        "enable_incremental_reviews": effective.enable_incremental_reviews,
+        "enable_test_plan": effective.enable_test_plan,
+        "enable_conversation": effective.enable_conversation,
+    }
+    policy_version = hashlib.sha256(
+        json.dumps(fingerprint_data, sort_keys=True).encode("utf-8")
+    ).hexdigest()[:16]
+
+    scope_key = (
+        f"{scope.installation_id}:{scope.repository_id}:{scope.pr_number}"
+        if hasattr(scope, "installation_id")
+        else str(scope)
+    )
+    return EffectivePolicy(
+        scope_key=scope_key,
+        base_sha=base_sha,
+        policy_version=policy_version,
+        settings=effective,
+        allow_blocking=False,
+        allow_auto_approve=False,
+        source_layers=layers,
+    )
 
 
 class ReviewFacts(BaseModel):

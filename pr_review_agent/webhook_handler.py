@@ -1,20 +1,65 @@
 from __future__ import annotations
+
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from pr_review_agent.app_context import AppContext
+from pr_review_agent.config import Settings
 from pr_review_agent.models import (
     ChangedFile,
     IssueCommentWebhookPayload,
     PullRequestWebhookPayload,
     ReviewCommentContext,
     ReviewCommentWebhookPayload,
+    ReviewOutput,
 )
 from pr_review_agent.pr_review_graph import PRReviewGraphState
+
+ValidatedEvent = PullRequestWebhookPayload | ReviewCommentWebhookPayload | IssueCommentWebhookPayload
+
+
+class RoutedAction(BaseModel):
+    action: Literal["review", "rerun", "answer", "skip"]
+    reason: str = ""
+    prompt: str = ""
+
+
+def route_event(event: ValidatedEvent, settings: Settings) -> RoutedAction:
+    if isinstance(event, PullRequestWebhookPayload):
+        if event.action not in settings.webhook_actions:
+            return RoutedAction(action="skip", reason=f"unsupported action: {event.action}")
+        return RoutedAction(action="review", reason=f"pull_request:{event.action}")
+
+    if isinstance(event, ReviewCommentWebhookPayload):
+        if event.action not in {"created", "edited"}:
+            return RoutedAction(action="skip", reason=f"unsupported action: {event.action}")
+        if event.comment.user.type == "Bot":
+            return RoutedAction(action="skip", reason="bot comment")
+        if not settings.enable_conversation:
+            return RoutedAction(action="skip", reason="conversation disabled")
+        if not settings.is_bot_mentioned(event.comment.body):
+            return RoutedAction(action="skip", reason="bot not mentioned")
+        return RoutedAction(action="answer", reason="review_comment_question", prompt=event.comment.body)
+
+    if isinstance(event, IssueCommentWebhookPayload):
+        if event.action not in {"created", "edited"}:
+            return RoutedAction(action="skip", reason=f"unsupported action: {event.action}")
+        if event.comment.user.type == "Bot":
+            return RoutedAction(action="skip", reason="bot comment")
+        if event.issue.pull_request is None:
+            return RoutedAction(action="skip", reason="issue comment is not on a pull request")
+        command_text = settings.extract_staff_review_prompt(event.comment.body)
+        if command_text is None:
+            return RoutedAction(action="skip", reason="no staff review command found")
+        if not settings.is_authorized_rerun_actor(event.comment.author_association):
+            return RoutedAction(action="skip", reason="unauthorized rerun actor")
+        return RoutedAction(action="rerun", reason="staff_review_command", prompt=command_text)
+
+    return RoutedAction(action="skip", reason="unsupported event")
 
 
 class WebhookHandler:
@@ -79,10 +124,13 @@ class WebhookHandler:
 
         if event == "pull_request":
             payload = self._parse_payload(PullRequestWebhookPayload, body, "Invalid pull_request payload")
-            if payload.action not in self.context.settings.webhook_actions:
-                return JSONResponse({"status": "ignored", "reason": f"unsupported action: {payload.action}"})
+            routed = route_event(payload, self.context.settings)
+            if routed.action == "skip":
+                return JSONResponse({"status": "ignored", "reason": routed.reason})
             self.context.track_delivery(delivery_id)
-            await self.process_pull_request_event(payload, delivery_id)
+            ok = await self.process_pull_request_event(payload, delivery_id)
+            if not ok:
+                return JSONResponse({"status": "error", "reason": "processing failed"}, status_code=500)
             return JSONResponse({"status": "processed"})
 
         if event == "pull_request_review_comment":
@@ -91,10 +139,13 @@ class WebhookHandler:
                 body,
                 "Invalid pull_request_review_comment payload",
             )
-            if payload.action not in {"created", "edited"}:
-                return JSONResponse({"status": "ignored", "reason": f"unsupported action: {payload.action}"})
+            routed = route_event(payload, self.context.settings)
+            if routed.action == "skip":
+                return JSONResponse({"status": "ignored", "reason": routed.reason})
             self.context.track_delivery(delivery_id)
-            await self.process_review_comment_event(payload, delivery_id)
+            ok = await self.process_review_comment_event(payload, delivery_id)
+            if not ok:
+                return JSONResponse({"status": "error", "reason": "processing failed"}, status_code=500)
             return JSONResponse({"status": "processed"})
 
         if event == "issue_comment":
@@ -103,15 +154,13 @@ class WebhookHandler:
                 body,
                 "Invalid issue_comment payload",
             )
-            if payload.action not in {"created", "edited"}:
-                return JSONResponse({"status": "ignored", "reason": f"unsupported action: {payload.action}"})
-            if payload.issue.pull_request is None:
-                return JSONResponse({"status": "ignored", "reason": "issue comment is not on a pull request"})
-            command_text = self.context.settings.extract_staff_review_prompt(payload.comment.body)
-            if command_text is None:
-                return JSONResponse({"status": "ignored", "reason": "no staff review command found"})
+            routed = route_event(payload, self.context.settings)
+            if routed.action == "skip":
+                return JSONResponse({"status": "ignored", "reason": routed.reason})
             self.context.track_delivery(delivery_id)
-            await self.process_issue_comment_event(payload, delivery_id, command_text)
+            ok = await self.process_issue_comment_event(payload, delivery_id, routed.prompt)
+            if not ok:
+                return JSONResponse({"status": "error", "reason": "processing failed"}, status_code=500)
             return JSONResponse({"status": "processed"})
 
         return JSONResponse({"status": "ignored", "reason": f"unsupported event: {event}"})
@@ -129,24 +178,32 @@ class WebhookHandler:
         self,
         payload: PullRequestWebhookPayload,
         delivery_id: str,
-    ) -> None:
+        *,
+        force_full_review: bool = False,
+    ) -> bool:
         owner = payload.repository.owner.login
         repo = payload.repository.name
         pr_number = payload.pull_request.number
 
         try:
             await self.context.pr_review_graph.ainvoke(
-                PRReviewGraphState(payload=payload, delivery_id=delivery_id)
+                PRReviewGraphState(
+                    payload=payload,
+                    delivery_id=delivery_id,
+                    force_full_review=force_full_review,
+                )
             )
+            return True
         except Exception:
             self.context.clear_delivery(delivery_id)
             self.context.logger.exception("Failed processing %s/%s#%s", owner, repo, pr_number)
+            return False
 
     async def process_review_comment_event(
         self,
         payload: ReviewCommentWebhookPayload,
         delivery_id: str,
-    ) -> None:
+    ) -> bool:
         owner = payload.repository.owner.login
         repo = payload.repository.name
         pr_number = payload.pull_request.number
@@ -154,7 +211,7 @@ class WebhookHandler:
 
         try:
             if payload.comment.user.type == "Bot":
-                return
+                return True
 
             installation_token = await self.context.github_client.get_installation_token(installation_id)
             pr_context = await self.context.github_client.get_pull_request(
@@ -163,20 +220,23 @@ class WebhookHandler:
                 pr_number,
                 installation_token,
             )
+            trusted_base_sha = pr_context.merge_base_sha or pr_context.base_sha
             effective_settings = await self.context.resolve_effective_settings(
                 owner,
                 repo,
-                pr_context.head_sha,
+                trusted_base_sha,
                 installation_token,
+                installation_id=installation_id,
+                pr_number=pr_number,
             )
             if not effective_settings.enable_conversation:
-                return
+                return True
             if not effective_settings.is_bot_mentioned(payload.comment.body):
-                return
+                return True
 
             path = payload.comment.path
             content = ""
-            if path:
+            if path and pr_context.head_sha:
                 content = (
                     await self.context.github_client.get_optional_file_content(
                         owner,
@@ -197,6 +257,7 @@ class WebhookHandler:
                     diff_hunk=payload.comment.diff_hunk,
                     line=payload.comment.line,
                     user_login=payload.comment.user.login,
+                    in_reply_to_id=payload.comment.in_reply_to_id,
                 ),
                 pr_context,
                 ChangedFile(
@@ -208,20 +269,23 @@ class WebhookHandler:
                     content=content,
                 ),
             )
-            await self.context.github_client.reply_to_review_comment(
-                owner,
-                repo,
-                pr_number,
-                payload.comment.id,
-                reply,
-                installation_token,
-            )
+            if effective_settings.publication_mode not in ("off", "shadow"):
+                target_comment_id = payload.comment.in_reply_to_id or payload.comment.id
+                await self.context.github_client.reply_to_review_comment(
+                    owner,
+                    repo,
+                    pr_number,
+                    target_comment_id,
+                    reply,
+                    installation_token,
+                )
             self.context.logger.info(
-                "Posted conversational reply owner=%s repo=%s pr=%s",
+                "Processed conversational reply owner=%s repo=%s pr=%s",
                 owner,
                 repo,
                 pr_number,
             )
+            return True
         except Exception:
             self.context.clear_delivery(delivery_id)
             self.context.logger.exception(
@@ -230,13 +294,14 @@ class WebhookHandler:
                 repo,
                 pr_number,
             )
+            return False
 
     async def process_issue_comment_event(
         self,
         payload: IssueCommentWebhookPayload,
         delivery_id: str,
         command_text: str,
-    ) -> None:
+    ) -> bool:
         owner = payload.repository.owner.login
         repo = payload.repository.name
         pr_number = payload.issue.number
@@ -244,7 +309,7 @@ class WebhookHandler:
 
         try:
             if payload.comment.user.type == "Bot":
-                return
+                return True
 
             installation_token = await self.context.github_client.get_installation_token(installation_id)
             pr_context = await self.context.github_client.get_pull_request(
@@ -253,41 +318,48 @@ class WebhookHandler:
                 pr_number,
                 installation_token,
             )
-            effective_settings = await self.context.resolve_effective_settings(
-                owner,
-                repo,
-                pr_context.head_sha,
-                installation_token,
+            synthetic_pr_payload = PullRequestWebhookPayload.model_validate(
+                {
+                    "action": "synchronize",
+                    "pull_request": {
+                        "number": pr_context.number,
+                        "title": pr_context.title,
+                        "body": pr_context.body,
+                        "html_url": pr_context.html_url,
+                        "head": {"sha": pr_context.head_sha, "ref": pr_context.head_ref},
+                        "base": {"sha": pr_context.base_sha, "ref": pr_context.base_ref}
+                        if pr_context.base_sha
+                        else None,
+                    },
+                    "repository": payload.repository.model_dump(),
+                    "installation": payload.installation.model_dump(),
+                }
             )
-            review_service = self.context.create_review_service(
-                effective_settings.with_overrides({"enable_incremental_reviews": False})
+            graph_result = await self.context.pr_review_graph.ainvoke(
+                PRReviewGraphState(
+                    payload=synthetic_pr_payload,
+                    delivery_id=delivery_id,
+                    force_full_review=True,
+                )
             )
-            files = await self.context.github_client.get_reviewable_files(
-                owner,
-                repo,
-                pr_context,
-                installation_token,
-                review_settings=review_service.settings,
-                include_paths=None,
+            review: ReviewOutput | None = (
+                graph_result.get("review") if isinstance(graph_result, dict) else getattr(graph_result, "review", None)
             )
-            review = await review_service.review_pull_request(files, pr_context)
-            if review is not None and review.event is not None:
-                await self.context.github_client.post_review(
+            effective_settings = (
+                graph_result.get("effective_settings")
+                if isinstance(graph_result, dict)
+                else getattr(graph_result, "effective_settings", None)
+            ) or self.context.settings
+            review_service = self.context.create_review_service(effective_settings)
+            reply = await review_service.answer_pull_request_comment(command_text, pr_context, review)
+            if effective_settings.publication_mode not in ("off", "shadow"):
+                await self.context.github_client.post_issue_comment(
                     owner,
                     repo,
                     pr_number,
-                    review,
+                    reply,
                     installation_token,
-                    pr_context.head_sha,
                 )
-            reply = await review_service.answer_pull_request_comment(command_text, pr_context, review)
-            await self.context.github_client.post_issue_comment(
-                owner,
-                repo,
-                pr_number,
-                reply,
-                installation_token,
-            )
             self.context.logger.info(
                 "Posted staff review reply owner=%s repo=%s pr=%s reran_review=%s",
                 owner,
@@ -295,6 +367,7 @@ class WebhookHandler:
                 pr_number,
                 review is not None,
             )
+            return True
         except Exception:
             self.context.clear_delivery(delivery_id)
             self.context.logger.exception(
@@ -303,3 +376,4 @@ class WebhookHandler:
                 repo,
                 pr_number,
             )
+            return False

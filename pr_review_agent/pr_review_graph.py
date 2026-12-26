@@ -5,7 +5,7 @@ from typing import Any, Literal
 from langgraph.graph import END, START, StateGraph
 from pydantic import Field
 
-from pr_review_agent.config import Settings, parse_repo_config
+from pr_review_agent.config import Settings
 from pr_review_agent.diff import ReviewManifest
 from pr_review_agent.github import GitHubClient
 from pr_review_agent.llm import LLMClient
@@ -15,13 +15,16 @@ from pr_review_agent.models import (
     PullRequestContext,
     PullRequestWebhookPayload,
     ReviewOutput,
+    Scope,
 )
+from pr_review_agent.policy import resolve_policy
 from pr_review_agent.review import ReviewService
 
 
 class PRReviewGraphState(AppBaseModel):
     payload: PullRequestWebhookPayload
     delivery_id: str
+    force_full_review: bool = False
     owner: str = ""
     repo: str = ""
     pr_number: int = 0
@@ -29,6 +32,7 @@ class PRReviewGraphState(AppBaseModel):
     installation_token: str | None = None
     pr_context: PullRequestContext | None = None
     effective_settings: Settings | None = None
+    policy_version: str = ""
     include_paths: set[str] | None = None
     manifest: ReviewManifest | None = None
     files: list[ChangedFile] = Field(default_factory=list)
@@ -97,20 +101,39 @@ def build_pr_review_graph(
         return {"pr_context": pr_context}
 
     async def resolve_effective_settings(state: PRReviewGraphState) -> dict[str, Any]:
-        repo_config_text = await github_client.get_repo_config_text(
-            state.owner,
-            state.repo,
-            state.pr_context.head_sha,
-            state.installation_token,
+        # Load repository rules exclusively from the trusted base revision, never head_sha.
+        trusted_base_sha = state.pr_context.merge_base_sha or state.pr_context.base_sha
+        repo_config_text = None
+        if trusted_base_sha:
+            repo_config_text = await github_client.get_repo_config_text(
+                state.owner,
+                state.repo,
+                trusted_base_sha,
+                state.installation_token,
+            )
+        command_options = {"enable_incremental_reviews": False} if state.force_full_review else None
+        policy = resolve_policy(
+            Scope(
+                installation_id=state.installation_id,
+                repository_id=f"{state.owner}/{state.repo}",
+                pr_number=state.pr_number,
+            ),
+            base_sha=trusted_base_sha,
+            service_settings=base_settings,
+            repo_config_text=repo_config_text,
+            command_options=command_options,
         )
-        if not repo_config_text:
-            return {"effective_settings": base_settings}
-        try:
-            effective_settings = base_settings.with_overrides(parse_repo_config(repo_config_text))
-        except Exception:
-            logger.exception("Failed parsing repo config owner=%s repo=%s", state.owner, state.repo)
-            effective_settings = base_settings
-        return {"effective_settings": effective_settings}
+        if "repo_base_invalid" in policy.source_layers:
+            logger.warning(
+                "Ignored invalid repo config owner=%s repo=%s base=%s",
+                state.owner,
+                state.repo,
+                trusted_base_sha,
+            )
+        return {
+            "effective_settings": policy.settings,
+            "policy_version": policy.policy_version,
+        }
 
     async def apply_pr_rules(state: PRReviewGraphState) -> dict[str, Any]:
         pr_text = f"{state.pr_context.title}\n{state.pr_context.body}"

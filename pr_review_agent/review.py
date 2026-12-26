@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 from typing import TYPE_CHECKING, Any
 
-from pr_review_agent.config import Settings
 from pydantic import ValidationError
 
+from pr_review_agent.config import Settings
 from pr_review_agent.models import (
     ChangedFile,
     FileReview,
@@ -17,9 +18,14 @@ from pr_review_agent.models import (
     ReviewIssue,
     ReviewOutput,
 )
+from pr_review_agent.policy import Decision, ReviewFacts, decide
 
 if TYPE_CHECKING:
     from pr_review_agent.llm import LLMClient
+
+
+class InvalidReviewOutputError(ValueError):
+    """Raised when a model response cannot be parsed into a valid structured review."""
 
 
 REVIEW_SYSTEM_PROMPT = """
@@ -32,6 +38,7 @@ Return valid JSON only.
 SUMMARY_SYSTEM_PROMPT = """
 You summarize pull request reviews for GitHub.
 Be factual, concise, and action-oriented.
+Do not declare a PR ready to merge or override the computed review decision.
 Return concise markdown bullets only.
 """.strip()
 
@@ -48,7 +55,29 @@ class ReviewService:
         pull_request: PullRequestContext,
     ) -> ReviewOutput | None:
         if not files:
-            return None
+            facts = ReviewFacts(
+                eligible_count=0,
+                completed_count=0,
+                publication_mode=self.settings.publication_mode,
+                post_review_summary=self.settings.post_review_summary,
+            )
+            decision = decide(facts)
+            body = self._compose_structured_summary(
+                decision=decision,
+                executive_summary="- No eligible files were submitted for review.",
+                analyses=[],
+                overflow_issues=[],
+                comments=[],
+            )
+            return ReviewOutput(
+                event=decision.github_event,
+                body=body,
+                comments=[],
+                analyses=[],
+                coverage=decision.coverage,
+                recommendation=decision.recommendation,
+                reasons=decision.reasons,
+            )
 
         semaphore = asyncio.Semaphore(self.settings.request_parallelism)
 
@@ -56,30 +85,67 @@ class ReviewService:
             async with semaphore:
                 try:
                     return await self._review_file(file, pull_request)
+                except InvalidReviewOutputError:
+                    self.logger.warning("File review produced invalid structured output path=%s", file.path)
+                    return FileReview(
+                        path=file.path,
+                        assessment="COMMENT",
+                        summary="Automated analysis failed due to invalid structured model output.",
+                        issues=[],
+                        patch=file.patch,
+                        errored=True,
+                        error_reason="invalid_output",
+                    )
                 except Exception:
                     self.logger.exception("File review failed path=%s", file.path)
                     return FileReview(
                         path=file.path,
                         assessment="COMMENT",
-                        summary="Automated analysis failed for this file due to an upstream provider error.",
+                        summary="Automated analysis failed due to an upstream provider error.",
                         issues=[],
                         patch=file.patch,
                         errored=True,
+                        error_reason="provider_error",
                     )
 
-        analyses = await asyncio.gather(*(review_file(file) for file in files))
-        active_analyses = [analysis for analysis in analyses if not analysis.skipped]
+        analyses = list(await asyncio.gather(*(review_file(file) for file in files)))
+        completed_analyses = [analysis for analysis in analyses if not analysis.skipped and not analysis.errored]
+        failed_analyses = [analysis for analysis in analyses if analysis.errored]
+        skipped_analyses = [analysis for analysis in analyses if analysis.skipped]
 
-        if not active_analyses and not self.settings.post_review_summary:
-            return None
+        all_issues = [issue for analysis in completed_analyses for issue in analysis.issues]
+        has_high_or_critical = any(issue.severity in {"high", "critical"} for issue in all_issues)
+        facts = ReviewFacts(
+            eligible_count=len(files),
+            completed_count=len(completed_analyses),
+            failed_count=len(failed_analyses),
+            skipped_required_count=len(skipped_analyses),
+            has_open_finding=bool(all_issues),
+            open_high_or_critical_unverified=has_high_or_critical,
+            publication_mode=self.settings.publication_mode,
+            post_review_summary=self.settings.post_review_summary,
+        )
+        decision = decide(facts)
 
-        comments, overflow_issues = self._build_inline_comments(active_analyses)
-        summary = await self._build_summary(active_analyses, pull_request, overflow_issues, comments)
+        comments, overflow_issues = self._build_inline_comments(completed_analyses)
+        summary = await self._build_summary(
+            decision=decision,
+            analyses=analyses,
+            completed_analyses=completed_analyses,
+            failed_analyses=failed_analyses,
+            skipped_analyses=skipped_analyses,
+            pull_request=pull_request,
+            overflow_issues=overflow_issues,
+            comments=comments,
+        )
         return ReviewOutput(
-            event=self._determine_event(active_analyses),
+            event=decision.github_event,
             body=summary,
             comments=comments,
             analyses=analyses,
+            coverage=decision.coverage,
+            recommendation=decision.recommendation,
+            reasons=decision.reasons,
         )
 
     async def _review_file(self, file: ChangedFile, pull_request: PullRequestContext) -> FileReview:
@@ -94,16 +160,41 @@ class ReviewService:
             )
 
         prompt = self._build_review_prompt(file, pull_request)
+        messages = [
+            {"role": "system", "content": REVIEW_SYSTEM_PROMPT},
+            {"role": "user", "content": prompt},
+        ]
         content = await self.llm_client.chat(
-            messages=[
-                {"role": "system", "content": REVIEW_SYSTEM_PROMPT},
-                {"role": "user", "content": prompt},
-            ],
+            messages=messages,
             model=self.settings.review_model,
             fallback_model=self.settings.resolved_fallback_review_model,
             max_tokens=1200,
         )
-        return self._parse_review_response(content, file)
+        try:
+            return self._parse_review_response(content, file)
+        except InvalidReviewOutputError as exc:
+            self.logger.warning("Retrying invalid review output once path=%s error=%s", file.path, exc)
+            repair_messages = [
+                *messages,
+                {
+                    "role": "user",
+                    "content": (
+                        "Your previous response did not match the required JSON schema. "
+                        f"Validation issue: {exc}. "
+                        "Return ONLY a single valid JSON object with required fields "
+                        "assessment (APPROVE|COMMENT|REQUEST_CHANGES), nonblank summary, "
+                        "and issues (each with integer line >= 1, valid type and severity, nonblank message, suggestion). "
+                        "REQUEST_CHANGES requires at least one issue; APPROVE requires zero issues."
+                    ),
+                },
+            ]
+            repaired = await self.llm_client.chat(
+                messages=repair_messages,
+                model=self.settings.review_model,
+                fallback_model=self.settings.resolved_fallback_review_model,
+                max_tokens=1200,
+            )
+            return self._parse_review_response(repaired, file)
 
     def _build_review_prompt(self, file: ChangedFile, pull_request: PullRequestContext) -> str:
         truncated_patch = file.patch[: self.settings.max_patch_chars]
@@ -146,7 +237,7 @@ Return JSON using this schema:
     {{
       "line": 12,
       "type": "bug|security|performance|maintainability|best-practice",
-      "severity": "high|medium|low",
+      "severity": "critical|high|medium|low",
       "message": "issue description",
       "suggestion": "specific fix"
     }}
@@ -156,66 +247,78 @@ Return JSON using this schema:
 
     def _parse_review_response(self, response_text: str, file: ChangedFile) -> FileReview:
         raw_json = self._extract_json_block(response_text)
-        if not raw_json:
-            return FileReview(
-                path=file.path,
-                assessment="COMMENT",
-                summary=response_text.strip() or "Review completed.",
-                issues=[],
-                patch=file.patch,
-            )
+        if raw_json is None:
+            raise InvalidReviewOutputError("response did not contain a complete JSON object")
 
         try:
-            data = LLMReviewResponse.model_validate_json(raw_json)
-        except ValidationError:
-            return FileReview(
-                path=file.path,
-                assessment="COMMENT",
-                summary=response_text.strip() or "Review completed.",
-                issues=[],
-                patch=file.patch,
-            )
+            decoded = json.loads(raw_json)
+        except json.JSONDecodeError as exc:
+            raise InvalidReviewOutputError("malformed or truncated JSON") from exc
+
+        if not isinstance(decoded, dict):
+            raise InvalidReviewOutputError("review JSON must be an object")
+
+        try:
+            data = LLMReviewResponse.model_validate(decoded)
+        except ValidationError as exc:
+            raise InvalidReviewOutputError("schema validation failed") from exc
 
         return FileReview(
             path=file.path,
-            assessment=data.assessment.strip().upper(),
-            summary=data.summary.strip(),
+            assessment=data.assessment,
+            summary=data.summary,
             issues=[
                 ReviewIssue(
-                    line=max(1, issue.line),
-                    type=issue.issue_type.strip().lower(),
-                    severity=issue.severity.strip().lower(),
-                    message=issue.message.strip(),
-                    suggestion=issue.suggestion.strip(),
+                    line=issue.line,
+                    type=issue.issue_type,
+                    severity=issue.severity,
+                    message=issue.message,
+                    suggestion=issue.suggestion,
                 )
                 for issue in data.issues[:3]
-                if issue.message.strip()
             ],
             patch=file.patch,
         )
 
     async def _build_summary(
         self,
+        *,
+        decision: Decision,
         analyses: list[FileReview],
+        completed_analyses: list[FileReview],
+        failed_analyses: list[FileReview],
+        skipped_analyses: list[FileReview],
         pull_request: PullRequestContext,
         overflow_issues: list[tuple[str, ReviewIssue]],
         comments: list[ReviewComment],
     ) -> str:
-        verdict = self._determine_event(analyses)
-        if not analyses:
+        if not completed_analyses:
             return self._compose_structured_summary(
-                verdict=verdict,
-                executive_summary="No substantive files were reviewed. The changes were filtered out or skipped as trivial.",
-                analyses=[],
-                overflow_issues=[],
-                comments=[],
+                decision=decision,
+                executive_summary=self._fallback_executive_summary(
+                    decision=decision,
+                    completed_analyses=completed_analyses,
+                    failed_analyses=failed_analyses,
+                    skipped_analyses=skipped_analyses,
+                    overflow_issues=overflow_issues,
+                    comments=comments,
+                ),
+                analyses=analyses,
+                overflow_issues=overflow_issues,
+                comments=comments,
             )
 
-        issue_count = sum(len(analysis.issues) for analysis in analyses)
+        issue_count = sum(len(analysis.issues) for analysis in completed_analyses)
         facts = "\n".join(
             [
                 f"- {analysis.path}: {analysis.assessment} | {analysis.summary}"
-                for analysis in analyses
+                for analysis in completed_analyses
+            ]
+        )
+        gaps = "\n".join(
+            [
+                *[f"- {analysis.path}: FAILED ({analysis.error_reason or 'error'})" for analysis in failed_analyses],
+                *[f"- {analysis.path}: SKIPPED ({analysis.skip_reason or 'skipped'})" for analysis in skipped_analyses],
             ]
         )
         overflow = "\n".join(
@@ -231,22 +334,28 @@ Summarize this pull request review as compact markdown bullets.
 
 PR title: {pull_request.title}
 PR URL: {pull_request.html_url}
-Files reviewed: {len(analyses)}
+Coverage: {decision.coverage}
+Recommendation: {decision.recommendation}
+Files completed: {len(completed_analyses)}
+Files failed: {len(failed_analyses)}
+Files skipped: {len(skipped_analyses)}
 Inline comments posted: {len(comments)}
 Total issues found: {issue_count}
-Final review event: {verdict}
-Merge recommendation: {self._merge_recommendation(verdict)}
+Decision rationale: {"; ".join(decision.reasons)}
 
 Per-file review results:
 {facts}
+
+Incomplete or skipped files:
+{gaps or "- none"}
 
 Issues not posted inline:
 {overflow or "- none"}
 
 Write:
 - 2 to 4 bullets total
-- mention the highest-risk findings first
-- mention whether the PR is ready to merge
+- mention any incomplete coverage or highest-risk findings first
+- do not contradict the computed recommendation ({decision.recommendation})
 {test_plan_instruction}
 """.strip()
 
@@ -261,12 +370,29 @@ Write:
                 max_tokens=700,
                 temperature=0.0,
             )
+            executive_summary = (executive_summary or "").strip()
+            if not executive_summary or "ready to merge" in executive_summary.lower():
+                executive_summary = self._fallback_executive_summary(
+                    decision=decision,
+                    completed_analyses=completed_analyses,
+                    failed_analyses=failed_analyses,
+                    skipped_analyses=skipped_analyses,
+                    overflow_issues=overflow_issues,
+                    comments=comments,
+                )
         except Exception:
             self.logger.exception("Falling back to local summary generation")
-            executive_summary = self._fallback_executive_summary(analyses, overflow_issues, comments)
+            executive_summary = self._fallback_executive_summary(
+                decision=decision,
+                completed_analyses=completed_analyses,
+                failed_analyses=failed_analyses,
+                skipped_analyses=skipped_analyses,
+                overflow_issues=overflow_issues,
+                comments=comments,
+            )
 
         return self._compose_structured_summary(
-            verdict=verdict,
+            decision=decision,
             executive_summary=executive_summary,
             analyses=analyses,
             overflow_issues=overflow_issues,
@@ -275,42 +401,64 @@ Write:
 
     def _fallback_executive_summary(
         self,
-        analyses: list[FileReview],
+        *,
+        decision: Decision,
+        completed_analyses: list[FileReview],
+        failed_analyses: list[FileReview],
+        skipped_analyses: list[FileReview],
         overflow_issues: list[tuple[str, ReviewIssue]],
         comments: list[ReviewComment],
     ) -> str:
         high_risk = [
             issue
-            for analysis in analyses
+            for analysis in completed_analyses
             for issue in analysis.issues
-            if issue.severity == "high"
+            if issue.severity in {"high", "critical"}
         ]
         lines = [
-            f"- Review outcome: **{self._determine_event(analyses)}** with {len(high_risk)} high-severity issue(s) across {len(analyses)} reviewed file(s).",
-            f"- Inline comments posted: {len(comments)}. Additional non-inline issues: {len(overflow_issues)}.",
+            (
+                f"- Review recommendation: **{decision.recommendation}** "
+                f"(coverage: **{decision.coverage}**, {len(high_risk)} high/critical issue(s) "
+                f"across {len(completed_analyses)} completed file(s))."
+            ),
         ]
-        lines.extend(f"- `{analysis.path}`: {analysis.summary}" for analysis in analyses[:3])
+        if failed_analyses:
+            failed_paths = ", ".join(f"`{a.path}`" for a in failed_analyses[:5])
+            lines.append(f"- Incomplete analysis on {len(failed_analyses)} file(s): {failed_paths}.")
+        if skipped_analyses:
+            skipped_paths = ", ".join(f"`{a.path}`" for a in skipped_analyses[:5])
+            lines.append(f"- Skipped {len(skipped_analyses)} file(s) requiring coverage check: {skipped_paths}.")
+        lines.append(
+            f"- Inline comments planned: {len(comments)}. Additional non-inline issues: {len(overflow_issues)}."
+        )
+        lines.extend(f"- `{analysis.path}`: {analysis.summary}" for analysis in completed_analyses[:3])
         return "\n".join(lines)
 
     def _compose_structured_summary(
         self,
         *,
-        verdict: str,
+        decision: Decision,
         executive_summary: str,
         analyses: list[FileReview],
         overflow_issues: list[tuple[str, ReviewIssue]],
         comments: list[ReviewComment],
     ) -> str:
-        issue_count = sum(len(analysis.issues) for analysis in analyses)
-        files_reviewed = len(analyses)
-        merge_decision = self._merge_recommendation(verdict)
-        badge = self._decision_badge(verdict)
+        completed = [a for a in analyses if not a.skipped and not a.errored]
+        failed = [a for a in analyses if a.errored]
+        skipped = [a for a in analyses if a.skipped]
+        issue_count = sum(len(analysis.issues) for analysis in completed)
+        recommendation_text = self._recommendation_summary(decision.recommendation)
+        badge = self._recommendation_badge(decision.recommendation)
+        event_label = decision.github_event or "NO_WRITE"
         overview_rows = [
-            ("Decision", f"{badge} {verdict}"),
-            ("Merge recommendation", merge_decision),
-            ("Files reviewed", str(files_reviewed)),
+            ("Recommendation", f"{badge} {decision.recommendation}"),
+            ("Coverage", decision.coverage),
+            ("Publication event", event_label),
+            ("Files completed", str(len(completed))),
+            ("Files failed", str(len(failed))),
+            ("Files skipped", str(len(skipped))),
             ("Issues found", str(issue_count)),
-            ("Inline comments posted", str(len(comments))),
+            ("Inline comments", str(len(comments))),
             ("Additional issues", str(len(overflow_issues))),
         ]
 
@@ -323,12 +471,10 @@ Write:
             "| --- | --- |",
         ]
         lines.extend(f"| {label} | {value} |" for label, value in overview_rows)
+        if decision.reasons:
+            lines.extend(["", "Reasons: " + "; ".join(decision.reasons)])
         lines.extend(
             [
-                "",
-                "### Merge Flow",
-                "",
-                self._build_mermaid_diagram(verdict, issue_count),
                 "",
                 "### Executive Summary",
                 "",
@@ -337,27 +483,36 @@ Write:
         )
 
         if analyses:
-            lines.extend(["", "### File Summary", "", "| File | Assessment | Issues | Summary |", "| --- | --- | ---: | --- |"])
-            for analysis in analyses[:10]:
+            lines.extend(
+                [
+                    "",
+                    "### File Summary",
+                    "",
+                    "| File | Status | Issues | Summary |",
+                    "| --- | --- | ---: | --- |",
+                ]
+            )
+            for analysis in analyses[:20]:
+                status = "FAILED" if analysis.errored else ("SKIPPED" if analysis.skipped else analysis.assessment)
                 lines.append(
-                    f"| `{analysis.path}` | {analysis.assessment} | {len(analysis.issues)} | {self._sanitize_table_text(analysis.summary)} |"
+                    f"| `{analysis.path}` | {status} | {len(analysis.issues)} | {self._sanitize_table_text(analysis.summary)} |"
                 )
 
-        risk_lines = self._build_risk_lines(analyses, overflow_issues)
+        risk_lines = self._build_risk_lines(completed, overflow_issues)
         if risk_lines:
             lines.extend(["", "### Key Risks", ""])
             lines.extend(risk_lines)
 
         if self.settings.enable_test_plan:
             lines.extend(["", "### Suggested Test Plan", ""])
-            lines.extend(self._build_test_plan(analyses))
+            lines.extend(self._build_test_plan(completed))
 
         lines.extend(
             [
                 "",
                 "### Merge Recommendation",
                 "",
-                f"**{merge_decision}**",
+                f"**{recommendation_text}**",
             ]
         )
         return "\n".join(lines)
@@ -408,56 +563,31 @@ Write:
 
     @staticmethod
     def _severity_rank(severity: str) -> int:
-        return {"high": 0, "medium": 1, "low": 2}.get(severity, 3)
+        return {"critical": 0, "high": 1, "medium": 2, "low": 3}.get(severity, 4)
 
     @staticmethod
     def _sanitize_table_text(text: str) -> str:
         return " ".join(text.replace("|", "/").split())
 
     @staticmethod
-    def _decision_badge(verdict: str) -> str:
+    def _recommendation_badge(recommendation: str) -> str:
         return {
-            "APPROVE": "🟢",
-            "COMMENT": "🟡",
-            "REQUEST_CHANGES": "🔴",
-        }.get(verdict, "⚪")
+            "no_findings": "🟢",
+            "attention": "🟡",
+            "incomplete": "⚠️",
+            "blocked": "🔴",
+            "skipped": "⚪",
+        }.get(recommendation, "⚪")
 
-    def _merge_recommendation(self, verdict: str) -> str:
+    @staticmethod
+    def _recommendation_summary(recommendation: str) -> str:
         return {
-            "APPROVE": "Ready to merge",
-            "COMMENT": "Merge after reviewing suggested improvements",
-            "REQUEST_CHANGES": "Do not merge until blocking issues are fixed",
-        }.get(verdict, "Review manually before merging")
-
-    def _build_mermaid_diagram(self, verdict: str, issue_count: int) -> str:
-        recommendation = self._merge_recommendation(verdict)
-        if verdict == "REQUEST_CHANGES":
-            decision_node = "hold[Do Not Merge Yet]"
-            decision_class = "hold"
-            path_label = "blocking issues"
-        elif verdict == "COMMENT":
-            decision_node = "caution[Merge After Suggested Fixes]"
-            decision_class = "caution"
-            path_label = "non-blocking issues"
-        else:
-            decision_node = "go[Ready To Merge]"
-            decision_class = "go"
-            path_label = "no blocking issues"
-
-        return "\n".join(
-            [
-                "```mermaid",
-                "flowchart LR",
-                "    pr[PR Diff] --> scan[Structured Review]",
-                f"    scan --> findings[Issues: {issue_count}]",
-                f"    findings -->|{path_label}| {decision_node}",
-                "    classDef go fill:#d1fae5,stroke:#059669,color:#065f46;",
-                "    classDef caution fill:#fef3c7,stroke:#d97706,color:#92400e;",
-                "    classDef hold fill:#fee2e2,stroke:#dc2626,color:#991b1b;",
-                f"    class {decision_class} {decision_class};",
-                "```",
-            ]
-        )
+            "no_findings": "No issues found in reviewed files; human review is still required",
+            "attention": "Review found items requiring attention before merging",
+            "incomplete": "Incomplete review — human review is required before merging",
+            "blocked": "Do not merge until blocking issues are fixed",
+            "skipped": "Review skipped by explicit trusted policy",
+        }.get(recommendation, "Human review is required before merging")
 
     def _build_inline_comments(
         self,
@@ -490,6 +620,7 @@ Write:
 
     def _format_comment(self, issue: ReviewIssue) -> str:
         severity_emoji = {
+            "critical": "🔴",
             "high": "🔴",
             "medium": "🟡",
             "low": "🟢",
@@ -501,13 +632,25 @@ Write:
         return body
 
     def _determine_event(self, analyses: list[FileReview]) -> str:
-        for analysis in analyses:
-            for issue in analysis.issues:
-                if issue.severity == "high" or issue.issue_type in {"security", "bug"}:
-                    return "REQUEST_CHANGES"
-        if any(analysis.issues for analysis in analyses):
-            return "COMMENT"
-        return "APPROVE"
+        completed = [analysis for analysis in analyses if not analysis.skipped and not analysis.errored]
+        failed = [analysis for analysis in analyses if analysis.errored]
+        skipped = [analysis for analysis in analyses if analysis.skipped]
+        all_issues = [issue for analysis in completed for issue in analysis.issues]
+        decision = decide(
+            ReviewFacts(
+                eligible_count=len(analyses),
+                completed_count=len(completed),
+                failed_count=len(failed),
+                skipped_required_count=len(skipped),
+                has_open_finding=bool(all_issues),
+                open_high_or_critical_unverified=any(
+                    issue.severity in {"high", "critical"} for issue in all_issues
+                ),
+                publication_mode=self.settings.publication_mode,
+                post_review_summary=self.settings.post_review_summary,
+            )
+        )
+        return decision.github_event or "COMMENT"
 
     def _should_skip_simple_change(self, file: ChangedFile) -> bool:
         if self.settings.review_simple_changes:
@@ -538,8 +681,17 @@ Write:
 
     @staticmethod
     def _extract_json_block(text: str) -> str | None:
-        match = re.search(r"\{[\s\S]*\}", text)
-        return match.group(0) if match else None
+        stripped = (text or "").strip()
+        if not stripped:
+            return None
+        if stripped.startswith("```"):
+            lines = stripped.splitlines()
+            if len(lines) < 3 or lines[-1].strip() != "```":
+                return None
+            stripped = "\n".join(lines[1:-1]).strip()
+        if not (stripped.startswith("{") and stripped.endswith("}")):
+            return None
+        return stripped
 
     async def answer_review_comment(
         self,
@@ -622,9 +774,16 @@ Reply concisely. Base the answer on the current PR review findings, explain trad
         if review is None:
             return "No fresh review findings are available."
 
-        verdict = review.event
-        lines = [f"Verdict: {verdict}"]
+        lines = [
+            f"Recommendation: {review.recommendation} (coverage: {review.coverage}, event: {review.event or 'NO_WRITE'})"
+        ]
         for analysis in review.analyses[:8]:
+            if analysis.errored:
+                lines.append(f"- {analysis.path}: FAILED ({analysis.error_reason or 'error'})")
+                continue
+            if analysis.skipped:
+                lines.append(f"- {analysis.path}: SKIPPED ({analysis.skip_reason or 'skipped'})")
+                continue
             issue_summaries = [
                 f"{issue.severity}/{issue.issue_type} at line {issue.line}: {issue.message}"
                 for issue in analysis.issues[:3]

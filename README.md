@@ -89,6 +89,7 @@ PORT=3000
 NODE_ENV=production
 LOG_LEVEL=INFO
 LOG_FORMAT=plain
+PUBLICATION_MODE=advisory             # deployment-only: off | shadow | advisory (cannot be raised by repo config)
 MAX_FILES_TO_REVIEW=10
 MAX_FILE_SIZE_KB=100
 REVIEW_TIMEOUT_MS=30000

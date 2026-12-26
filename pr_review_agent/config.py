@@ -73,6 +73,10 @@ class Settings(BaseSettings):
     environment: str = Field(default="production", validation_alias="NODE_ENV")
     log_level: str = Field(default="INFO", validation_alias="LOG_LEVEL")
     log_format: Literal["plain", "json"] = Field(default="plain", validation_alias="LOG_FORMAT")
+    publication_mode: Literal["off", "shadow", "advisory"] = Field(
+        default="advisory",
+        validation_alias="PUBLICATION_MODE",
+    )
     max_files_to_review: int = Field(default=10, validation_alias="MAX_FILES_TO_REVIEW")
     max_file_size_kb: int = Field(default=100, validation_alias="MAX_FILE_SIZE_KB")
     review_timeout_ms: int = Field(default=30000, validation_alias="REVIEW_TIMEOUT_MS")

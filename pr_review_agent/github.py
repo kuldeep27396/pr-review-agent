@@ -18,6 +18,7 @@ from pr_review_agent.models import (
     PullRequestContext,
     ReviewOutput,
 )
+from pr_review_agent.policy import enforce_publication_mode
 
 
 class GitHubClient:
@@ -342,8 +343,21 @@ class GitHubClient:
         installation_token: str,
         commit_id: str,
     ) -> None:
+        effective_event = enforce_publication_mode(
+            review.event,
+            self.settings.publication_mode,
+        )
+        if effective_event is None:
+            self.logger.info(
+                "Skipping GitHub review write owner=%s repo=%s pr=%s mode=%s",
+                owner,
+                repo,
+                pr_number,
+                self.settings.publication_mode,
+            )
+            return
         payload: dict[str, Any] = {
-            "event": review.event,
+            "event": effective_event,
             "body": f"{self.review_marker}\n{review.body}",
             "commit_id": commit_id,
         }

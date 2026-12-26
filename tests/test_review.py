@@ -19,6 +19,7 @@ from pr_review_agent.pr_review_graph import (
     route_after_review_generation,
     route_after_rule_evaluation,
 )
+from pr_review_agent.policy import Decision
 from pr_review_agent.review import ReviewService, extract_added_lines
 
 
@@ -187,7 +188,12 @@ ignore_keywords = ["@agent ignore"]
             patch="@@ -10,1 +12,1 @@",
         )
         body = service._compose_structured_summary(
-            verdict="REQUEST_CHANGES",
+            decision=Decision(
+                coverage="complete",
+                recommendation="blocked",
+                github_event="COMMENT",
+                reasons=["verified high/critical regression detected"],
+            ),
             executive_summary="- High-risk provider failure path still aborts important work.",
             analyses=[analysis],
             overflow_issues=[(analysis.path, analysis.issues[0])],
@@ -195,7 +201,7 @@ ignore_keywords = ["@agent ignore"]
         )
         self.assertIn("### Merge Recommendation", body)
         self.assertIn("Do not merge until blocking issues are fixed", body)
-        self.assertIn("```mermaid", body)
+        self.assertNotIn("```mermaid", body)
         self.assertIn("| `pr_review_agent/llm.py` | REQUEST_CHANGES | 1 |", body)
 
     def test_pull_request_comment_context_uses_review_findings(self) -> None:
@@ -223,7 +229,8 @@ ignore_keywords = ["@agent ignore"]
             ],
         )
         findings = service._build_findings_context(review)
-        self.assertIn("Verdict: COMMENT", findings)
+        self.assertIn("Recommendation: incomplete", findings)
+        self.assertIn("event: COMMENT", findings)
         self.assertIn("pr_review_agent/github.py", findings)
         self.assertIn("medium/maintainability", findings)
 

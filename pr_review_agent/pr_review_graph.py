@@ -181,19 +181,22 @@ def build_pr_review_graph(
             logger.info("No review generated for %s/%s#%s", state.owner, state.repo, state.pr_number)
             return {"skip_processing": True, "skip_reason": "no review generated"}
 
-        total_issues = sum(len(analysis.issues) for analysis in review.analyses)
-        if total_issues == 0 and not state.effective_settings.post_review_summary:
+        if review.event is None:
             logger.info(
-                "Clean review for %s/%s#%s; summary posting disabled",
+                "Review publication suppressed owner=%s repo=%s pr=%s recommendation=%s coverage=%s",
                 state.owner,
                 state.repo,
                 state.pr_number,
+                review.recommendation,
+                review.coverage,
             )
-            return {"review": review, "skip_processing": True, "skip_reason": "clean review without summary"}
+            return {"review": review, "skip_processing": True, "skip_reason": "; ".join(review.reasons) or "suppressed"}
 
         return {"review": review}
 
     async def post_review(state: PRReviewGraphState) -> dict[str, Any]:
+        if state.review is None or state.review.event is None:
+            return {}
         await github_client.post_review(
             state.owner,
             state.repo,

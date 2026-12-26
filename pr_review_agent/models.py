@@ -2,11 +2,20 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from pr_review_agent.policy import CoverageStatus, GitHubReviewEvent, Recommendation
+
+IssueType = Literal["bug", "security", "performance", "maintainability", "best-practice"]
+IssueSeverity = Literal["critical", "high", "medium", "low"]
 
 
 class AppBaseModel(BaseModel):
     model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+
+class StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
 
 class PullRequestContext(AppBaseModel):
@@ -35,6 +44,47 @@ class ReviewIssue(AppBaseModel):
     suggestion: str = ""
 
 
+class LLMReviewIssue(StrictModel):
+    line: int = Field(ge=1)
+    issue_type: IssueType = Field(alias="type")
+    severity: IssueSeverity
+    message: str
+    suggestion: str = ""
+
+    @field_validator("line", mode="before")
+    @classmethod
+    def _reject_bool_and_non_int_line(cls, value: Any) -> int:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError("line must be a positive integer")
+        return value
+
+    @field_validator("issue_type", "severity", mode="before")
+    @classmethod
+    def _normalize_label(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
+
+    @field_validator("message", mode="before")
+    @classmethod
+    def _require_nonblank_message(cls, value: Any) -> str:
+        if not isinstance(value, str):
+            raise ValueError("message must be a nonblank string")
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("message must not be blank")
+        return stripped
+
+    @field_validator("suggestion", mode="before")
+    @classmethod
+    def _normalize_suggestion(cls, value: Any) -> str:
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            raise ValueError("suggestion must be a string")
+        return value.strip()
+
+
 class FileReview(AppBaseModel):
     path: str
     assessment: str
@@ -44,6 +94,7 @@ class FileReview(AppBaseModel):
     skip_reason: str = ""
     patch: str = ""
     errored: bool = False
+    error_reason: str = ""
 
 
 class ReviewComment(AppBaseModel):
@@ -53,10 +104,13 @@ class ReviewComment(AppBaseModel):
 
 
 class ReviewOutput(AppBaseModel):
-    event: str
+    event: GitHubReviewEvent | None
     body: str
     comments: list[ReviewComment]
     analyses: list[FileReview]
+    coverage: CoverageStatus = "none"
+    recommendation: Recommendation = "incomplete"
+    reasons: list[str] = Field(default_factory=list)
 
 
 class ReviewCommentContext(AppBaseModel):
@@ -68,10 +122,35 @@ class ReviewCommentContext(AppBaseModel):
     user_login: str = ""
 
 
-class LLMReviewResponse(AppBaseModel):
-    assessment: str = "COMMENT"
-    summary: str = "Review completed."
-    issues: list[ReviewIssue] = Field(default_factory=list)
+class LLMReviewResponse(StrictModel):
+    assessment: GitHubReviewEvent
+    summary: str
+    issues: list[LLMReviewIssue]
+
+    @field_validator("assessment", mode="before")
+    @classmethod
+    def _normalize_assessment(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip().upper()
+        return value
+
+    @field_validator("summary", mode="before")
+    @classmethod
+    def _require_nonblank_summary(cls, value: Any) -> str:
+        if not isinstance(value, str):
+            raise ValueError("summary must be a nonblank string")
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("summary must not be blank")
+        return stripped
+
+    @model_validator(mode="after")
+    def _check_consistency(self) -> "LLMReviewResponse":
+        if self.assessment == "REQUEST_CHANGES" and not self.issues:
+            raise ValueError("REQUEST_CHANGES requires at least one issue")
+        if self.assessment == "APPROVE" and self.issues:
+            raise ValueError("APPROVE cannot include reported issues")
+        return self
 
 
 class GitHubAccount(AppBaseModel):

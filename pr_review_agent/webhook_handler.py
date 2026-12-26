@@ -271,7 +271,7 @@ class WebhookHandler:
                 include_paths=None,
             )
             review = await review_service.review_pull_request(files, pr_context)
-            if review is not None:
+            if review is not None and review.event is not None:
                 await self.context.github_client.post_review(
                     owner,
                     repo,

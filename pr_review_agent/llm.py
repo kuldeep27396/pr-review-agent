@@ -110,7 +110,16 @@ class LLMClient:
         try:
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
-            self.logger.error("LLM request failed: %s", exc.response.text)
+            request_id = exc.response.headers.get("x-request-id", "")
+            retry_after = exc.response.headers.get("retry-after", "")
+            self.logger.error(
+                "LLM request failed provider=%s model=%s status=%s request_id=%s retry_after=%s",
+                provider,
+                model,
+                exc.response.status_code,
+                request_id,
+                retry_after,
+            )
             raise
 
         data = response.json()

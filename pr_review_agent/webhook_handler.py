@@ -241,9 +241,9 @@ class WebhookHandler:
         try:
             return model.model_validate_json(body)
         except ValidationError as exc:
-            details = exc.errors(include_url=False)
-            message = f"{error_detail}: {details}"
-            self.context.logger.warning("%s", message)
+            error_types = [err.get("type", "invalid") for err in exc.errors(include_url=False)]
+            message = f"{error_detail}: {len(error_types)} validation error(s)"
+            self.context.logger.warning("%s types=%s", message, error_types[:5])
             raise HTTPException(status_code=400, detail=message) from exc
 
     async def process_pull_request_event(

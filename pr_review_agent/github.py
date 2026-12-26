@@ -83,11 +83,13 @@ class GitHubClient:
         try:
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
+            request_id = exc.response.headers.get("x-github-request-id", "")
             self.logger.error(
-                "GitHub API request failed for %s %s: %s",
+                "GitHub API request failed method=%s path=%s status=%s request_id=%s",
                 method,
                 url,
-                exc.response.text,
+                exc.response.status_code,
+                request_id,
             )
             raise
         return response
@@ -196,10 +198,12 @@ class GitHubClient:
         try:
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
+            request_id = exc.response.headers.get("x-github-request-id", "")
             self.logger.error(
-                "GitHub API request failed for GET %s: %s",
+                "GitHub API request failed method=GET path=%s status=%s request_id=%s",
                 f"/repos/{owner}/{repo}/contents/{quote(path, safe='/')}",
-                exc.response.text,
+                exc.response.status_code,
+                request_id,
             )
             raise
 

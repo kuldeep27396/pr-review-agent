@@ -779,6 +779,8 @@ Write:
         overflow_issues: list[tuple[str, ReviewIssue]] = []
         seen: set[tuple[str, int, str]] = set()
 
+        # Prioritize highest-severity issues with deterministic path/line tie-breaks (fixes R09).
+        candidates: list[tuple[str, ReviewIssue, set[int]]] = []
         for analysis in analyses:
             valid_lines = extract_added_lines(analysis.patch)
             for issue in analysis.issues:
@@ -786,17 +788,21 @@ Write:
                 if issue_key in seen:
                     continue
                 seen.add(issue_key)
+                candidates.append((analysis.path, issue, valid_lines))
 
-                if valid_lines and issue.line in valid_lines and len(comments) < self.settings.max_comments_per_review:
-                    comments.append(
-                        ReviewComment(
-                            path=analysis.path,
-                            line=issue.line,
-                            body=self._format_comment(issue),
-                        )
+        candidates.sort(key=lambda item: (self._severity_rank(item[1].severity), item[0], item[1].line))
+
+        for path, issue, valid_lines in candidates:
+            if valid_lines and issue.line in valid_lines and len(comments) < self.settings.max_comments_per_review:
+                comments.append(
+                    ReviewComment(
+                        path=path,
+                        line=issue.line,
+                        body=self._format_comment(issue),
                     )
-                else:
-                    overflow_issues.append((analysis.path, issue))
+                )
+            else:
+                overflow_issues.append((path, issue))
 
         return comments, overflow_issues
 

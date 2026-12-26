@@ -86,6 +86,14 @@ class Settings(BaseSettings):
         default="advisory",
         validation_alias="PUBLICATION_MODE",
     )
+    review_engine: Literal["legacy", "pydantic_ai"] = Field(
+        default="legacy",
+        validation_alias="REVIEW_ENGINE",
+    )
+    allowed_fallback_providers: Annotated[tuple[str, ...], NoDecode] = Field(
+        default_factory=tuple,
+        validation_alias="ALLOWED_FALLBACK_PROVIDERS",
+    )
     max_files_to_review: int = Field(default=10, ge=1, validation_alias="MAX_FILES_TO_REVIEW")
     max_file_size_kb: int = Field(default=100, ge=1, validation_alias="MAX_FILE_SIZE_KB")
     review_timeout_ms: int = Field(default=30000, ge=1, validation_alias="REVIEW_TIMEOUT_MS")
@@ -153,6 +161,7 @@ class Settings(BaseSettings):
         "summary_only_keywords",
         "staff_review_commands",
         "authorized_rerun_associations",
+        "allowed_fallback_providers",
         "generated_markers",
         "webhook_actions",
         mode="before",

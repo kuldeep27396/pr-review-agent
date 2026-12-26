@@ -43,10 +43,16 @@ class LLMClient:
                 model,
             )
         ]
-        if self.settings.fallback_llm_provider and self.settings.fallback_api_key:
+        fallback_provider = self.settings.fallback_llm_provider
+        allowed_fallbacks = self.settings.allowed_fallback_providers
+        fallback_allowed = (
+            fallback_provider is not None
+            and (not allowed_fallbacks or fallback_provider in allowed_fallbacks)
+        )
+        if fallback_allowed and self.settings.fallback_api_key:
             providers.append(
                 (
-                    self.settings.fallback_llm_provider,
+                    fallback_provider,
                     self.settings.fallback_api_key,
                     fallback_model or model,
                 )

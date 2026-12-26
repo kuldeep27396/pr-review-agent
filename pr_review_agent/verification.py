@@ -196,6 +196,8 @@ def render_concise_review(
     carried_count: int = 0,
     resolved_count: int = 0,
     limitations: list[str] | None = None,
+    carried_findings: list[object] | None = None,
+    resolved_findings: list[object] | None = None,
 ) -> str:
     """Render one authoritative recommendation without generic diagrams or repeated decisions."""
     lines = [
@@ -220,6 +222,27 @@ def render_concise_review(
         lines.extend(["", "### Actionable Findings"])
         for f in non_blocking:
             lines.append(f"- `{f.path}:{f.line}` [{f.candidate.severity}/{f.candidate.category}] {f.candidate.actual or f.candidate.impact}")
+
+    if carried_findings:
+        lines.extend(["", "### Carried Prior Findings"])
+        for cf in carried_findings:
+            path = getattr(cf, "primary_path", "")
+            line_no = getattr(cf, "display_line", 1)
+            sev = getattr(cf, "severity", "")
+            status = getattr(cf, "status", "")
+            cause = getattr(cf, "root_cause", "")
+            lines.append(f"- `{path}:{line_no}` [{sev}/{status}] {cause}")
+
+    if resolved_findings:
+        lines.extend(["", "### Resolved Findings"])
+        for rf in resolved_findings:
+            path = getattr(rf, "primary_path", "")
+            line_no = getattr(rf, "display_line", 1)
+            sha = getattr(rf, "resolved_sha", "") or ""
+            ev = getattr(rf, "resolution_evidence", "") or ""
+            cause = getattr(rf, "root_cause", "")
+            ref = f" ({ev} at `{sha[:12]}`)" if sha or ev else ""
+            lines.append(f"- `{path}:{line_no}` resolved{ref}: {cause}")
 
     if plan.uncertain_or_preexisting:
         lines.extend(["", "### Needs Context / Pre-existing"])

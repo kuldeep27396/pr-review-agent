@@ -651,6 +651,219 @@ class PR32ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await gh.aclose()
 
+    async def test_f4_reconciliation_preserves_verifier_failure_and_confirmed_blocker_on_pydantic_ai(self):
+        from pydantic_ai.models.function import FunctionModel
+        from pydantic_ai.messages import ModelResponse, ToolCallPart
+
+        from pr_review_agent.findings import StoredFinding, make_fingerprint
+        from pr_review_agent.models import PullRequestWebhookPayload
+
+        def _make_model(verifier_mode: str):
+            def fn(messages, info):
+                agent_name = getattr(info, "output_tools", None)
+                tool_name = agent_name[0].name if agent_name else "final_result"
+                prompt_text = str(messages)
+                if "adversarial code review verifier" in prompt_text or "Claim:" in prompt_text:
+                    if verifier_mode == "timeout":
+                        raise TimeoutError("verifier timed out")
+                    return ModelResponse(
+                        parts=[
+                            ToolCallPart(
+                                tool_name=tool_name,
+                                args={
+                                    "status": "confirmed",
+                                    "reason": "Verified division by zero.",
+                                    "evidence_refs": [
+                                        {
+                                            "repository_id": "owner/repo",
+                                            "commit_sha": "head-1",
+                                            "path": "a.py",
+                                            "start_line": 1,
+                                            "end_line": 1,
+                                            "quote": "x = 1 / 0",
+                                        }
+                                    ],
+                                },
+                            )
+                        ]
+                    )
+                if "b.py" in prompt_text and "a.py" not in prompt_text:
+                    return ModelResponse(
+                        parts=[
+                            ToolCallPart(
+                                tool_name=tool_name,
+                                args={"summary": "Removed file.", "candidates": [], "limitations": [], "refused": False},
+                            )
+                        ]
+                    )
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name=tool_name,
+                            args={
+                                "summary": "Found div by zero.",
+                                "candidates": [
+                                    {
+                                        "category": "bug",
+                                        "severity": "high",
+                                        "affected_symbol": "x",
+                                        "primary_location": "a.py:1",
+                                        "attribution": "introduced",
+                                        "trigger": "import",
+                                        "expected": "safe value",
+                                        "actual": "x = 1 / 0 crashes",
+                                        "impact": "ZeroDivisionError",
+                                        "suggested_fix": "Use 2",
+                                        "regression_test": "test import",
+                                        "evidence_refs": [
+                                            {
+                                                "repository_id": "owner/repo",
+                                                "commit_sha": "head-1",
+                                                "path": "a.py",
+                                                "start_line": 1,
+                                                "end_line": 1,
+                                                "quote": "x = 1 / 0",
+                                            }
+                                        ],
+                                    }
+                                ],
+                                "limitations": [],
+                                "refused": False,
+                            },
+                        )
+                    ]
+                )
+
+            return FunctionModel(fn)
+
+        settings = _settings(review_engine="pydantic_ai", publication_mode="approval")
+        scope = Scope(installation_id=1, repository_id="owner/repo", pr_number=7)
+        snap = Snapshot(scope=scope, base_sha="base-1", merge_base_sha="base-1", head_sha="head-1")
+        changes = [
+            GitHubChangedFile(filename="a.py", status="modified", additions=1, deletions=1, changes=2, patch="@@ -1 +1 @@\n-x = 1\n+x = 1 / 0\n"),
+            GitHubChangedFile(filename="b.py", status="removed", additions=0, deletions=1, changes=1, patch="@@ -1 +0,0 @@\n-y = 1\n"),
+        ]
+        files = [
+            ChangedFile(path="a.py", status="modified", additions=1, deletions=1, patch=changes[0].patch, content="x = 1 / 0\n", base_content="x = 1\n"),
+            ChangedFile(path="b.py", status="removed", additions=0, deletions=1, patch=changes[1].patch, content="", base_content="y = 1\n"),
+        ]
+        expected = {
+            "timeout": ("COMMENT", "incomplete"),
+            "confirmed": ("REQUEST_CHANGES", "blocked"),
+        }
+        for case, (exp_event, exp_rec) in expected.items():
+            for with_prior_removed in (False, True):
+                finding_store = InMemoryFindingStore()
+                if with_prior_removed:
+                    prior_fp = make_fingerprint("style", "y", "old low note", ["b.py"])
+                    from pr_review_agent.findings import Reconciliation
+
+                    await finding_store.save_reconciliation(
+                        scope,
+                        Reconciliation(
+                            findings=[
+                                StoredFinding(
+                                    finding_id="prior-low-b",
+                                    installation_id=1,
+                                    repository_id="owner/repo",
+                                    pr_number=7,
+                                    fingerprint=prior_fp,
+                                    category="style",
+                                    severity="low",
+                                    canonical_symbol="y",
+                                    root_cause="old low note",
+                                    primary_path="b.py",
+                                    display_line=1,
+                                    status="open",
+                                    first_seen_sha="old",
+                                    last_seen_sha="old",
+                                )
+                            ]
+                        ),
+                    )
+                gh = AsyncMock()
+                _configure_fake_gh(gh, settings)
+                gh.get_review_manifest = AsyncMock(return_value=(build_manifest(snap, changes, settings), files))
+                llm = AsyncMock()
+                g = build_pr_review_graph(
+                    settings,
+                    gh,
+                    llm,
+                    logging.getLogger("f4"),
+                    finding_store=finding_store,
+                    pydantic_ai_model=_make_model(case),
+                )
+                await g.ainvoke(initial_state_from_payload(PullRequestWebhookPayload.model_validate(_pr_payload()), f"f4-{case}-{with_prior_removed}"))
+                posted = gh.post_review.await_args.args[3]
+                self.assertEqual((posted.event, posted.recommendation), (exp_event, exp_rec), f"{case} prior={with_prior_removed}")
+                self.assertIn(posted.recommendation, posted.body)
+                if case == "timeout":
+                    self.assertIn("verification checks failed", posted.body)
+
+    async def test_f5_insufficient_high_severity_claim_withholds_approval(self):
+        from pydantic_ai.messages import ModelResponse, ToolCallPart
+        from pydantic_ai.models.function import FunctionModel
+
+        from pr_review_agent.models import PullRequestWebhookPayload
+
+        def _insufficient_model(messages, info):
+            tool_name = info.output_tools[0].name if getattr(info, "output_tools", None) else "final_result"
+            if "adversarial code review verifier" in str(messages) or "Claim:" in str(messages):
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name=tool_name,
+                            args={
+                                "status": "insufficient",
+                                "reason": "Missing caller evidence.",
+                                "evidence_refs": [
+                                    {"repository_id": "owner/repo", "commit_sha": "head-1", "path": "a.py", "start_line": 1, "end_line": 1, "quote": "x = 2"}
+                                ],
+                            },
+                        )
+                    ]
+                )
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name=tool_name,
+                        args={
+                            "summary": "Possible issue.",
+                            "candidates": [
+                                {
+                                    "category": "bug",
+                                    "severity": "high",
+                                    "affected_symbol": "x",
+                                    "primary_location": "a.py:1",
+                                    "attribution": "introduced",
+                                    "trigger": "call",
+                                    "expected": "ok",
+                                    "actual": "maybe broken",
+                                    "impact": "crash",
+                                    "suggested_fix": "",
+                                    "regression_test": "",
+                                    "evidence_refs": [
+                                        {"repository_id": "owner/repo", "commit_sha": "head-1", "path": "a.py", "start_line": 1, "end_line": 1, "quote": "x = 2"}
+                                    ],
+                                }
+                            ],
+                            "limitations": [],
+                            "refused": False,
+                        },
+                    )
+                ]
+            )
+
+        settings = _settings(review_engine="pydantic_ai", publication_mode="approval")
+        gh = AsyncMock()
+        _configure_fake_gh(gh, settings)
+        g = build_pr_review_graph(settings, gh, AsyncMock(), logging.getLogger("f5"), pydantic_ai_model=FunctionModel(_insufficient_model))
+        await g.ainvoke(initial_state_from_payload(PullRequestWebhookPayload.model_validate(_pr_payload()), "f5-run"))
+        posted = gh.post_review.await_args.args[3]
+        self.assertEqual((posted.event, posted.recommendation), ("COMMENT", "attention"))
+        self.assertIn("insufficient", posted.body)
+        self.assertEqual(posted.comments, [])
+
     async def test_02_queued_staff_review_command_runs_review_and_reply(self):
         store = InMemoryJobStore()
         ctx = AppContext(_settings(), job_store=store)

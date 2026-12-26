@@ -395,7 +395,7 @@ def build_pr_review_graph(
         effective_settings: Settings,
         files: list[ChangedFile],
         manifest: ReviewManifest | None,
-    ) -> tuple[ReviewOutput, list[TaskOutcome], list[str], list[str], bool]:
+    ) -> tuple[ReviewOutput, list[TaskOutcome], list[str], list[str], Any, Any, list[str]]:
         from pr_review_agent.agents.cross_file import investigate_cross_file
         from pr_review_agent.agents.functional import investigate
         from pr_review_agent.agents.testing import investigate_tests
@@ -582,20 +582,26 @@ def build_pr_review_graph(
                 )
             )
 
-        decision = decide(
-            ReviewFacts(
-                eligible_count=len(files) + len(effective_manifest.deferred_paths()),
-                completed_count=len(completed_ids),
-                failed_count=len(failed_ids) + (0 if all_required_ok else len(missing_req)) + (1 if verifier_failed else 0),
-                coverage_override=effective_manifest.coverage_status(),
-                has_verified_blocking_finding=bool(pub_plan.summary_blockers),
-                has_open_finding=bool(pub_plan.summary_actionable),
-                publication_mode=effective_settings.publication_mode,
-                post_review_summary=effective_settings.post_review_summary,
-                allow_blocking=effective_settings.publication_mode in {"blocking", "approval"},
-                allow_auto_approve=effective_settings.publication_mode == "approval",
-            )
+        open_high_or_critical_unverified = any(
+            vf.status == "insufficient"
+            and vf.candidate.severity in {"high", "critical"}
+            and vf.candidate.attribution != "pre_existing"
+            for vf in pub_plan.uncertain_or_preexisting
         )
+        engine_facts = ReviewFacts(
+            eligible_count=len(files) + len(effective_manifest.deferred_paths()),
+            completed_count=len(completed_ids),
+            failed_count=len(failed_ids) + (0 if all_required_ok else len(missing_req)) + (1 if verifier_failed else 0),
+            coverage_override=effective_manifest.coverage_status(),
+            has_verified_blocking_finding=bool(pub_plan.summary_blockers),
+            has_open_finding=bool(pub_plan.summary_actionable),
+            open_high_or_critical_unverified=open_high_or_critical_unverified,
+            publication_mode=effective_settings.publication_mode,
+            post_review_summary=effective_settings.post_review_summary,
+            allow_blocking=effective_settings.publication_mode in {"blocking", "approval"},
+            allow_auto_approve=effective_settings.publication_mode == "approval",
+        )
+        decision = decide(engine_facts)
         limitations = []
         if missing_req:
             limitations.append(f"Missing required tasks: {', '.join(missing_req)}")
@@ -618,7 +624,7 @@ def build_pr_review_graph(
             deferred_paths=effective_manifest.deferred_paths(),
             missing_patch_paths=effective_manifest.missing_patch_paths(),
         )
-        return review, outcomes, completed_ids, failed_ids, (not all_required_ok or verifier_failed)
+        return review, outcomes, completed_ids, failed_ids, engine_facts, pub_plan, limitations
 
     async def generate_review(state: PRReviewGraphState) -> dict[str, Any]:
         run_id = _run_key(state)
@@ -692,10 +698,21 @@ def build_pr_review_graph(
         completed_ids: list[str] = []
         failed_ids: list[str] = []
         task_outcomes: list[TaskOutcome] = []
+        engine_facts: Any = None
+        engine_plan: Any = None
+        engine_limitations: list[str] = []
 
         if effective_settings.review_engine == "pydantic_ai":
             if pending_files or not restored_analyses:
-                review, task_outcomes, new_done, new_failed, _ = await _run_pydantic_ai_engine(
+                (
+                    review,
+                    task_outcomes,
+                    new_done,
+                    new_failed,
+                    engine_facts,
+                    engine_plan,
+                    engine_limitations,
+                ) = await _run_pydantic_ai_engine(
                     run_id=run_id,
                     scope=scope,
                     snapshot=snapshot,
@@ -900,57 +917,91 @@ def build_pr_review_graph(
         from pr_review_agent.policy import ReviewFacts, decide
 
         if reconciliation.carried_findings or reconciliation.has_uncertain_prior_blocker or reconciliation.resolved_findings:
-            completed_a = [a for a in review.analyses if not a.errored and not a.skipped]
-            failed_a = [a for a in review.analyses if a.errored]
-            skipped_a = [a for a in review.analyses if a.skipped]
-            all_current_issues = [issue for a in completed_a for issue in a.issues]
-            facts = ReviewFacts(
-                eligible_count=max(1, len(review.analyses)),
-                completed_count=len(completed_a),
-                failed_count=len(failed_a),
-                skipped_required_count=len(skipped_a),
-                coverage_override=review.coverage,
-                uncertain_prior_blocker=reconciliation.has_uncertain_prior_blocker,
-                has_carried_confirmed_blocker=reconciliation.has_carried_confirmed_blocker,
-                has_open_finding=reconciliation.has_open_finding or bool(all_current_issues),
-                open_high_or_critical_unverified=(
-                    reconciliation.has_open_carried_high_unverified
-                    or any(i.severity in {"high", "critical"} for i in all_current_issues)
-                ),
-                publication_mode=effective_settings.publication_mode,
-                post_review_summary=effective_settings.post_review_summary,
-                allow_blocking=effective_settings.publication_mode in {"blocking", "approval"},
-                allow_auto_approve=effective_settings.publication_mode == "approval",
-            )
-            reconciled_decision = decide(facts)
-            comments, overflow = review_service._build_inline_comments(completed_a)
-            re_rendered_body = review_service._compose_structured_summary(
-                decision=reconciled_decision,
-                executive_summary=review_service._fallback_executive_summary(
+            if engine_facts is not None and engine_plan is not None:
+                from pr_review_agent.verification import render_concise_review
+
+                facts = engine_facts.model_copy(
+                    update={
+                        "uncertain_prior_blocker": engine_facts.uncertain_prior_blocker or reconciliation.has_uncertain_prior_blocker,
+                        "has_carried_confirmed_blocker": reconciliation.has_carried_confirmed_blocker,
+                        "has_open_finding": engine_facts.has_open_finding or reconciliation.has_open_finding,
+                        "open_high_or_critical_unverified": (
+                            engine_facts.open_high_or_critical_unverified or reconciliation.has_open_carried_high_unverified
+                        ),
+                    }
+                )
+                reconciled_decision = decide(facts)
+                re_rendered_body = render_concise_review(
+                    recommendation=reconciled_decision.recommendation,
+                    coverage=reconciled_decision.coverage,
+                    plan=engine_plan,
+                    carried_count=len(reconciliation.carried_findings),
+                    resolved_count=len(reconciliation.resolved_findings),
+                    limitations=engine_limitations,
+                    carried_findings=reconciliation.carried_findings,
+                    resolved_findings=reconciliation.resolved_findings,
+                )
+                review = review.model_copy(
+                    update={
+                        "coverage": reconciled_decision.coverage,
+                        "recommendation": reconciled_decision.recommendation,
+                        "event": reconciled_decision.github_event,
+                        "reasons": reconciled_decision.reasons,
+                        "body": re_rendered_body,
+                    }
+                )
+            else:
+                completed_a = [a for a in review.analyses if not a.errored and not a.skipped]
+                failed_a = [a for a in review.analyses if a.errored]
+                skipped_a = [a for a in review.analyses if a.skipped]
+                all_current_issues = [issue for a in completed_a for issue in a.issues]
+                facts = ReviewFacts(
+                    eligible_count=max(1, len(review.analyses)),
+                    completed_count=len(completed_a),
+                    failed_count=len(failed_a),
+                    skipped_required_count=len(skipped_a),
+                    coverage_override=review.coverage,
+                    uncertain_prior_blocker=reconciliation.has_uncertain_prior_blocker,
+                    has_carried_confirmed_blocker=reconciliation.has_carried_confirmed_blocker,
+                    has_open_finding=reconciliation.has_open_finding or bool(all_current_issues),
+                    open_high_or_critical_unverified=(
+                        reconciliation.has_open_carried_high_unverified
+                        or any(i.severity in {"high", "critical"} for i in all_current_issues)
+                    ),
+                    publication_mode=effective_settings.publication_mode,
+                    post_review_summary=effective_settings.post_review_summary,
+                    allow_blocking=effective_settings.publication_mode in {"blocking", "approval"},
+                    allow_auto_approve=effective_settings.publication_mode == "approval",
+                )
+                reconciled_decision = decide(facts)
+                comments, overflow = review_service._build_inline_comments(completed_a)
+                re_rendered_body = review_service._compose_structured_summary(
                     decision=reconciled_decision,
-                    completed_analyses=completed_a,
-                    failed_analyses=failed_a,
-                    skipped_analyses=skipped_a,
+                    executive_summary=review_service._fallback_executive_summary(
+                        decision=reconciled_decision,
+                        completed_analyses=completed_a,
+                        failed_analyses=failed_a,
+                        skipped_analyses=skipped_a,
+                        overflow_issues=overflow,
+                        comments=comments,
+                        manifest=manifest,
+                    ),
+                    analyses=review.analyses,
                     overflow_issues=overflow,
                     comments=comments,
                     manifest=manifest,
-                ),
-                analyses=review.analyses,
-                overflow_issues=overflow,
-                comments=comments,
-                manifest=manifest,
-                carried_findings=reconciliation.carried_findings,
-                resolved_findings=reconciliation.resolved_findings,
-            )
-            review = review.model_copy(
-                update={
-                    "coverage": reconciled_decision.coverage,
-                    "recommendation": reconciled_decision.recommendation,
-                    "event": reconciled_decision.github_event,
-                    "reasons": reconciled_decision.reasons,
-                    "body": re_rendered_body,
-                }
-            )
+                    carried_findings=reconciliation.carried_findings,
+                    resolved_findings=reconciliation.resolved_findings,
+                )
+                review = review.model_copy(
+                    update={
+                        "coverage": reconciled_decision.coverage,
+                        "recommendation": reconciled_decision.recommendation,
+                        "event": reconciled_decision.github_event,
+                        "reasons": reconciled_decision.reasons,
+                        "body": re_rendered_body,
+                    }
+                )
 
         rt.reviews[run_id] = review
         if review.event is None:

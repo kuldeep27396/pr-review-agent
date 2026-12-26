@@ -43,10 +43,16 @@ class LLMClient:
                 model,
             )
         ]
-        if self.settings.fallback_llm_provider and self.settings.fallback_api_key:
+        fallback_provider = self.settings.fallback_llm_provider
+        allowed_fallbacks = self.settings.allowed_fallback_providers
+        fallback_allowed = (
+            fallback_provider is not None
+            and (not allowed_fallbacks or fallback_provider in allowed_fallbacks)
+        )
+        if fallback_allowed and self.settings.fallback_api_key:
             providers.append(
                 (
-                    self.settings.fallback_llm_provider,
+                    fallback_provider,
                     self.settings.fallback_api_key,
                     fallback_model or model,
                 )
@@ -104,7 +110,16 @@ class LLMClient:
         try:
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
-            self.logger.error("LLM request failed: %s", exc.response.text)
+            request_id = exc.response.headers.get("x-request-id", "")
+            retry_after = exc.response.headers.get("retry-after", "")
+            self.logger.error(
+                "LLM request failed provider=%s model=%s status=%s request_id=%s retry_after=%s",
+                provider,
+                model,
+                exc.response.status_code,
+                request_id,
+                retry_after,
+            )
             raise
 
         data = response.json()

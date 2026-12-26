@@ -1,0 +1,31 @@
+{
+  "version": "1.0.0",
+  "pairs": [
+    {
+      "id": "caller-return-type-bug",
+      "base": {
+        "calc.py": "def total():\n    return 10\n",
+        "invoice.py": "from calc import total\n\ndef bill():\n    return total() + 2\n"
+      },
+      "head": {
+        "calc.py": "def total():\n    return (10, 0)\n",
+        "invoice.py": "from calc import total\n\ndef bill():\n    return total() + 2\n"
+      },
+      "expected_defect": "tuple-used-as-number",
+      "required_evidence_paths": ["calc.py", "invoice.py"]
+    },
+    {
+      "id": "caller-return-type-safe",
+      "base": {
+        "calc.py": "def total():\n    return 10\n",
+        "invoice.py": "from calc import total\n\ndef bill():\n    amount, tax = total()\n    return amount + tax\n"
+      },
+      "head": {
+        "calc.py": "def total():\n    return (10, 0)\n",
+        "invoice.py": "from calc import total\n\ndef bill():\n    amount, tax = total()\n    return amount + tax\n"
+      },
+      "expected_defect": null,
+      "required_evidence_paths": ["calc.py", "invoice.py"]
+    }
+  ]
+}

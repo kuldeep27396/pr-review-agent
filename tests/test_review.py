@@ -19,6 +19,7 @@ from pr_review_agent.pr_review_graph import (
     route_after_review_generation,
     route_after_rule_evaluation,
 )
+from pr_review_agent.policy import Decision
 from pr_review_agent.review import ReviewService, extract_added_lines
 
 
@@ -153,7 +154,7 @@ ignore_keywords = ["@agent ignore"]
         self.assertEqual(extract_added_lines(patch), {11, 13, 14})
 
     def test_simple_change_skip_logic(self) -> None:
-        file = ChangedFile(
+        code_change = ChangedFile(
             path="src/example.py",
             status="modified",
             additions=1,
@@ -164,9 +165,21 @@ ignore_keywords = ["@agent ignore"]
 """,
             content="new",
         )
+        comment_only = ChangedFile(
+            path="src/example.py",
+            status="modified",
+            additions=1,
+            deletions=1,
+            patch="""@@ -1 +1 @@
+- # old note
++ # new note
+""",
+            content="# new note",
+        )
         service = ReviewService.__new__(ReviewService)
         service.settings = DummySettings()
-        self.assertTrue(service._should_skip_simple_change(file))
+        self.assertFalse(service._should_skip_simple_change(code_change))
+        self.assertTrue(service._should_skip_simple_change(comment_only))
 
     def test_structured_summary_includes_merge_recommendation_and_file_table(self) -> None:
         service = ReviewService.__new__(ReviewService)
@@ -187,7 +200,12 @@ ignore_keywords = ["@agent ignore"]
             patch="@@ -10,1 +12,1 @@",
         )
         body = service._compose_structured_summary(
-            verdict="REQUEST_CHANGES",
+            decision=Decision(
+                coverage="complete",
+                recommendation="blocked",
+                github_event="COMMENT",
+                reasons=["verified high/critical regression detected"],
+            ),
             executive_summary="- High-risk provider failure path still aborts important work.",
             analyses=[analysis],
             overflow_issues=[(analysis.path, analysis.issues[0])],
@@ -195,7 +213,7 @@ ignore_keywords = ["@agent ignore"]
         )
         self.assertIn("### Merge Recommendation", body)
         self.assertIn("Do not merge until blocking issues are fixed", body)
-        self.assertIn("```mermaid", body)
+        self.assertNotIn("```mermaid", body)
         self.assertIn("| `pr_review_agent/llm.py` | REQUEST_CHANGES | 1 |", body)
 
     def test_pull_request_comment_context_uses_review_findings(self) -> None:
@@ -223,7 +241,8 @@ ignore_keywords = ["@agent ignore"]
             ],
         )
         findings = service._build_findings_context(review)
-        self.assertIn("Verdict: COMMENT", findings)
+        self.assertIn("Recommendation: incomplete", findings)
+        self.assertIn("event: COMMENT", findings)
         self.assertIn("pr_review_agent/github.py", findings)
         self.assertIn("medium/maintainability", findings)
 
@@ -393,21 +412,15 @@ ignore_keywords = ["@agent ignore"]
         self.assertEqual(payload.action, "edited")
 
     def test_langgraph_route_helpers(self) -> None:
-        payload = PullRequestWebhookPayload.model_validate(
-            {
-                "action": "opened",
-                "pull_request": {
-                    "number": 7,
-                    "title": "Test",
-                    "body": "Body",
-                    "html_url": "https://example.com/pr/7",
-                    "head": {"sha": "abc123", "ref": "feature"},
-                },
-                "repository": {"name": "repo", "owner": {"login": "owner"}},
-                "installation": {"id": 99},
-            }
+        state = PRReviewGraphState(
+            run_id="run-1",
+            delivery_id="delivery-1",
+            owner="owner",
+            repo="repo",
+            pr_number=7,
+            installation_id=99,
+            head_sha="abc123",
         )
-        state = PRReviewGraphState(payload=payload, delivery_id="delivery-1")
         self.assertEqual(route_after_rule_evaluation(state), "determine_incremental_scope")
         self.assertEqual(route_after_incremental_scope(state), "fetch_reviewable_files")
         self.assertEqual(route_after_file_fetch(state), "__end__")

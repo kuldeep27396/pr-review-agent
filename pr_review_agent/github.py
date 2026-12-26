@@ -9,15 +9,28 @@ import httpx
 import jwt
 
 from pr_review_agent.config import Settings
+from pr_review_agent.diff import (
+    ReviewManifest,
+    build_manifest,
+    build_unified_diff,
+    is_binary_content,
+    is_binary_path,
+    matches_glob,
+)
 from pr_review_agent.models import (
     ChangedFile,
     GitHubChangedFile,
     GitHubCompareResponse,
+    GitHubIssueComment,
     GitHubPullRequest,
+    GitHubReviewComment,
     GitHubReviewRecord,
     PullRequestContext,
     ReviewOutput,
+    Scope,
+    Snapshot,
 )
+from pr_review_agent.policy import enforce_publication_mode
 
 
 class GitHubClient:
@@ -72,11 +85,13 @@ class GitHubClient:
         try:
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
+            request_id = exc.response.headers.get("x-github-request-id", "")
             self.logger.error(
-                "GitHub API request failed for %s %s: %s",
+                "GitHub API request failed method=%s path=%s status=%s request_id=%s",
                 method,
                 url,
-                exc.response.text,
+                exc.response.status_code,
+                request_id,
             )
             raise
         return response
@@ -185,10 +200,12 @@ class GitHubClient:
         try:
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
+            request_id = exc.response.headers.get("x-github-request-id", "")
             self.logger.error(
-                "GitHub API request failed for GET %s: %s",
+                "GitHub API request failed method=GET path=%s status=%s request_id=%s",
                 f"/repos/{owner}/{repo}/contents/{quote(path, safe='/')}",
-                exc.response.text,
+                exc.response.status_code,
+                request_id,
             )
             raise
 
@@ -213,6 +230,180 @@ class GitHubClient:
             installation_token,
         )
 
+    async def get_merge_base(
+        self,
+        owner: str,
+        repo: str,
+        base_sha: str,
+        head_sha: str,
+        installation_token: str,
+    ) -> str:
+        if not base_sha or not head_sha:
+            return base_sha
+        try:
+            response = await self._installation_request(
+                "GET",
+                f"/repos/{owner}/{repo}/compare/{base_sha}...{head_sha}",
+                installation_token,
+            )
+            data = GitHubCompareResponse.model_validate(response.json())
+            if data.merge_base_commit and data.merge_base_commit.sha:
+                return data.merge_base_commit.sha
+        except httpx.HTTPError:
+            self.logger.warning(
+                "Could not resolve merge base owner=%s repo=%s base=%s head=%s",
+                owner,
+                repo,
+                base_sha,
+                head_sha,
+            )
+        return base_sha
+
+    async def get_review_manifest(
+        self,
+        owner: str,
+        repo: str,
+        pr: PullRequestContext,
+        installation_token: str,
+        review_settings: Settings | None = None,
+        include_paths: set[str] | None = None,
+        *,
+        installation_id: int = 0,
+        repository_id: int | str = "",
+    ) -> tuple[ReviewManifest, list[ChangedFile]]:
+        effective_settings = review_settings or self.settings
+        pinned_base = pr.merge_base_sha or pr.base_sha
+        snapshot = Snapshot(
+            scope=Scope(
+                installation_id=installation_id,
+                repository_id=repository_id or f"{owner}/{repo}",
+                pr_number=pr.number,
+            ),
+            base_sha=pr.base_sha,
+            merge_base_sha=pinned_base,
+            head_sha=pr.head_sha,
+        )
+
+        raw_files = await self.list_pull_request_files(owner, repo, pr.number, installation_token)
+        # Re-read PR metadata after paginated file listing to detect concurrent pushes.
+        verified_pr = await self.get_pull_request(owner, repo, pr.number, installation_token)
+        snapshot_consistent = verified_pr.head_sha == pr.head_sha and (
+            not pr.base_sha or not verified_pr.base_sha or verified_pr.base_sha == pr.base_sha
+        )
+        observed_count = verified_pr.changed_files_count
+        if observed_count is None:
+            observed_count = pr.changed_files_count
+
+        if not snapshot_consistent:
+            self.logger.warning(
+                "Discarding mixed snapshot owner=%s repo=%s pr=%s expected_head=%s actual_head=%s",
+                owner,
+                repo,
+                pr.number,
+                pr.head_sha,
+                verified_pr.head_sha,
+            )
+            manifest = build_manifest(
+                snapshot,
+                raw_files,
+                effective_settings,
+                include_paths=include_paths,
+                observed_file_count=observed_count,
+                snapshot_consistent=False,
+            )
+            return manifest, []
+
+        file_contents: dict[str, tuple[str | None, str | None]] = {}
+        generated_paths: set[str] = set()
+        eligible_fetched = 0
+
+        for item in raw_files:
+            path = item.filename
+            if include_paths is not None and path not in include_paths:
+                continue
+            if is_binary_path(path):
+                continue
+            if effective_settings.include_patterns and not any(
+                matches_glob(path, pattern) for pattern in effective_settings.include_patterns
+            ):
+                continue
+            if any(matches_glob(path, pattern) for pattern in effective_settings.exclude_patterns):
+                continue
+            if eligible_fetched >= effective_settings.max_files_to_review and item.patch:
+                continue
+
+            head_content: str | None = None
+            base_content: str | None = None
+
+            if item.status != "removed" and pr.head_sha:
+                try:
+                    head_content = await self.get_optional_file_content(
+                        owner, repo, path, pr.head_sha, installation_token
+                    )
+                except httpx.HTTPError:
+                    head_content = None
+
+            needs_base = (
+                item.status == "removed"
+                or (not item.patch and item.status != "added")
+            )
+            base_lookup_path = item.previous_filename or path
+            if needs_base and pinned_base:
+                try:
+                    base_content = await self.get_optional_file_content(
+                        owner, repo, base_lookup_path, pinned_base, installation_token
+                    )
+                except httpx.HTTPError:
+                    base_content = None
+
+            if head_content is not None and self._is_generated_file(path, head_content, effective_settings):
+                generated_paths.add(path)
+            elif (
+                item.status == "removed"
+                and base_content is not None
+                and self._is_generated_file(path, base_content, effective_settings)
+            ):
+                generated_paths.add(path)
+            else:
+                if not is_binary_content(head_content) and not is_binary_content(base_content):
+                    eligible_fetched += 1
+
+            file_contents[path] = (head_content, base_content)
+
+        manifest = build_manifest(
+            snapshot,
+            raw_files,
+            effective_settings,
+            include_paths=include_paths,
+            observed_file_count=observed_count,
+            api_truncated=len(raw_files) >= 3000,
+            snapshot_consistent=True,
+            file_contents=file_contents,
+            generated_paths=generated_paths,
+        )
+
+        result: list[ChangedFile] = []
+        for mf in manifest.eligible_files():
+            head_content, base_content = file_contents.get(mf.path, (None, None))
+            patch = mf.patch
+            if not patch and head_content is not None and base_content is not None:
+                patch = build_unified_diff(mf.path, base_content, head_content)
+            result.append(
+                ChangedFile(
+                    path=mf.path,
+                    status=mf.change_status,
+                    additions=mf.additions,
+                    deletions=mf.deletions,
+                    patch=patch,
+                    content=head_content or "",
+                    base_content=base_content or "",
+                    previous_path=mf.previous_path,
+                    size_bytes=mf.size_bytes,
+                    hunk_ids=[h.hunk_id for h in mf.hunks],
+                )
+            )
+        return manifest, result
+
     async def get_reviewable_files(
         self,
         owner: str,
@@ -222,50 +413,15 @@ class GitHubClient:
         review_settings: Settings | None = None,
         include_paths: set[str] | None = None,
     ) -> list[ChangedFile]:
-        effective_settings = review_settings or self.settings
-        raw_files = await self.list_pull_request_files(owner, repo, pr.number, installation_token)
-        result: list[ChangedFile] = []
-        max_changes = effective_settings.max_file_size_kb * 10
-
-        for item in raw_files:
-            path = item.filename
-            status = item.status
-            if include_paths is not None and path not in include_paths:
-                continue
-            if status == "removed":
-                continue
-            if item.changes > max_changes:
-                continue
-            if not effective_settings.should_review_path(path):
-                continue
-            if len(result) >= effective_settings.max_files_to_review:
-                break
-
-            content = ""
-            for ref in (pr.head_sha, pr.head_ref):
-                try:
-                    fetched = await self.get_optional_file_content(owner, repo, path, ref, installation_token)
-                    if fetched is not None:
-                        content = fetched
-                        break
-                except httpx.HTTPError:
-                    continue
-
-            if self._is_generated_file(path, content, effective_settings):
-                continue
-
-            result.append(
-                ChangedFile(
-                    path=path,
-                    status=status,
-                    additions=item.additions,
-                    deletions=item.deletions,
-                    patch=item.patch,
-                    content=content,
-                )
-            )
-
-        return result
+        _, files = await self.get_review_manifest(
+            owner,
+            repo,
+            pr,
+            installation_token,
+            review_settings=review_settings,
+            include_paths=include_paths,
+        )
+        return files
 
     def _is_generated_file(self, path: str, content: str, review_settings: Settings) -> bool:
         if self._has_generated_header_marker(content, review_settings):
@@ -295,13 +451,23 @@ class GitHubClient:
         pr_number: int,
         installation_token: str,
     ) -> list[GitHubReviewRecord]:
-        response = await self._installation_request(
-            "GET",
-            f"/repos/{owner}/{repo}/pulls/{pr_number}/reviews",
-            installation_token,
-            params={"per_page": 100},
-        )
-        return [GitHubReviewRecord.model_validate(item) for item in response.json()]
+        reviews: list[GitHubReviewRecord] = []
+        page = 1
+        while True:
+            response = await self._installation_request(
+                "GET",
+                f"/repos/{owner}/{repo}/pulls/{pr_number}/reviews",
+                installation_token,
+                params={"per_page": 100, "page": page},
+            )
+            batch = [GitHubReviewRecord.model_validate(item) for item in response.json()]
+            if not batch:
+                break
+            reviews.extend(batch)
+            if len(batch) < 100:
+                break
+            page += 1
+        return reviews
 
     async def get_latest_agent_review_commit(
         self,
@@ -341,10 +507,28 @@ class GitHubClient:
         review: ReviewOutput,
         installation_token: str,
         commit_id: str,
-    ) -> None:
+        *,
+        operation_id: str | None = None,
+    ) -> int | None:
+        effective_event = enforce_publication_mode(
+            review.event,
+            self.settings.publication_mode,
+            allow_blocking=self.settings.publication_mode in {"blocking", "approval"},
+            allow_auto_approve=self.settings.publication_mode == "approval",
+        )
+        if effective_event is None:
+            self.logger.info(
+                "Skipping GitHub review write owner=%s repo=%s pr=%s mode=%s",
+                owner,
+                repo,
+                pr_number,
+                self.settings.publication_mode,
+            )
+            return None
+        op_marker = f"\n<!-- pr-review-agent:op={operation_id} -->" if operation_id else ""
         payload: dict[str, Any] = {
-            "event": review.event,
-            "body": f"{self.review_marker}\n{review.body}",
+            "event": effective_event,
+            "body": f"{self.review_marker}{op_marker}\n{review.body}",
             "commit_id": commit_id,
         }
         if review.comments:
@@ -356,12 +540,44 @@ class GitHubClient:
                 }
                 for comment in review.comments
             ]
-        await self._installation_request(
+        response = await self._installation_request(
             "POST",
             f"/repos/{owner}/{repo}/pulls/{pr_number}/reviews",
             installation_token,
             json=payload,
         )
+        try:
+            data = response.json()
+            if isinstance(data, dict) and data.get("id") is not None:
+                return int(data["id"])
+        except Exception:
+            pass
+        return None
+
+    async def list_review_comments(
+        self,
+        owner: str,
+        repo: str,
+        pr_number: int,
+        installation_token: str,
+    ) -> list[GitHubReviewComment]:
+        comments: list[GitHubReviewComment] = []
+        page = 1
+        while True:
+            response = await self._installation_request(
+                "GET",
+                f"/repos/{owner}/{repo}/pulls/{pr_number}/comments",
+                installation_token,
+                params={"per_page": 100, "page": page},
+            )
+            batch = [GitHubReviewComment.model_validate(item) for item in response.json()]
+            if not batch:
+                break
+            comments.extend(batch)
+            if len(batch) < 100:
+                break
+            page += 1
+        return comments
 
     async def reply_to_review_comment(
         self,
@@ -371,13 +587,45 @@ class GitHubClient:
         in_reply_to: int,
         body: str,
         installation_token: str,
-    ) -> None:
-        await self._installation_request(
+    ) -> int | None:
+        response = await self._installation_request(
             "POST",
             f"/repos/{owner}/{repo}/pulls/{pr_number}/comments",
             installation_token,
             json={"body": body, "in_reply_to": in_reply_to},
         )
+        try:
+            data = response.json()
+            if isinstance(data, dict) and data.get("id") is not None:
+                return int(data["id"])
+        except Exception:
+            pass
+        return None
+
+    async def list_issue_comments(
+        self,
+        owner: str,
+        repo: str,
+        issue_number: int,
+        installation_token: str,
+    ) -> list[GitHubIssueComment]:
+        comments: list[GitHubIssueComment] = []
+        page = 1
+        while True:
+            response = await self._installation_request(
+                "GET",
+                f"/repos/{owner}/{repo}/issues/{issue_number}/comments",
+                installation_token,
+                params={"per_page": 100, "page": page},
+            )
+            batch = [GitHubIssueComment.model_validate(item) for item in response.json()]
+            if not batch:
+                break
+            comments.extend(batch)
+            if len(batch) < 100:
+                break
+            page += 1
+        return comments
 
     async def post_issue_comment(
         self,
@@ -386,10 +634,17 @@ class GitHubClient:
         issue_number: int,
         body: str,
         installation_token: str,
-    ) -> None:
-        await self._installation_request(
+    ) -> int | None:
+        response = await self._installation_request(
             "POST",
             f"/repos/{owner}/{repo}/issues/{issue_number}/comments",
             installation_token,
             json={"body": body},
         )
+        try:
+            data = response.json()
+            if isinstance(data, dict) and data.get("id") is not None:
+                return int(data["id"])
+        except Exception:
+            pass
+        return None

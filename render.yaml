@@ -46,3 +46,32 @@ services:
         value: 3
       - key: LOG_LEVEL
         value: INFO
+      - key: PUBLICATION_MODE
+        value: shadow
+      - key: DATABASE_URL
+        sync: false
+
+  - type: worker
+    name: pr-review-worker
+    runtime: python
+    plan: starter
+    region: oregon
+    buildCommand: pip install -r requirements.txt
+    startCommand: python -m pr_review_agent.worker
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PUBLICATION_MODE
+        value: shadow
+      - key: DATABASE_URL
+        sync: false
+      - key: GITHUB_APP_ID
+        sync: false
+      - key: GITHUB_PRIVATE_KEY
+        sync: false
+      - key: GITHUB_WEBHOOK_SECRET
+        sync: false
+      - key: LLM_PROVIDER
+        value: groq
+      - key: GROQ_API_KEY
+        sync: false

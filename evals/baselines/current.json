@@ -1,0 +1,733 @@
+{
+  "suite": "regression",
+  "engine": "legacy",
+  "build_sha": "d12604f",
+  "total": 18,
+  "passed": 18,
+  "failed": 0,
+  "forbidden_approvals": 0,
+  "records": [
+    {
+      "case_id": "r01-provider-timeout",
+      "build_sha": "d12604f",
+      "snapshot_id": "base-r01..head-r01",
+      "policy_version": "6f6cc48cd97fe602",
+      "engine": "legacy",
+      "model_version": "openai/gpt-oss-120b",
+      "prompt_version": "v1",
+      "budget": {
+        "max_files_to_review": 10,
+        "max_comments_per_review": 20
+      },
+      "candidates": [],
+      "findings": [],
+      "recommendation": "incomplete",
+      "coverage": "none",
+      "event": "COMMENT",
+      "body": "## PR Review\n\n### Decision\n\n| Item | Value |\n| --- | --- |\n| Recommendation | ⚠️ incomplete |\n| Coverage | none |\n| Publication event | COMMENT |\n| Files completed | 0 |\n| Files failed | 1 |\n| Files skipped | 0 |\n| Files deferred | 0 |\n| Missing patches | 0 |\n| Issues found | 0 |\n| Inline comments | 0 |\n| Additional issues | 0 |\n| Hunk coverage | 0/1 |\n\nReasons: 1 required task(s) failed\n\n### Executive Summary\n\n- Review recommendation: **incomplete** (coverage: **none**, 0 high/critical issue(s) across 0 completed file(s)).\n- Incomplete analysis on 1 file(s): `price.py`.\n- Inline comments planned: 0. Additional non-inline issues: 0.\n\n### File Summary\n\n| File | Status | Issues | Summary |\n| --- | --- | ---: | --- |\n| `price.py` | FAILED | 0 | Automated analysis failed due to an upstream provider error. |\n\n### Suggested Test Plan\n\n- Run targeted tests for the touched files and a smoke test of the main user flow.\n\n### Merge Recommendation\n\n**Incomplete review — human review is required before merging**",
+      "deferred_paths": [],
+      "added_lines": [],
+      "excluded_paths": [],
+      "http_status": null,
+      "ok": true,
+      "elapsed_ms": 36.246249997930136,
+      "provider_attempts": 1,
+      "input_tokens": 334,
+      "output_tokens": 0,
+      "estimated_cost_usd": null,
+      "error": null
+    },
+    {
+      "case_id": "r02-invalid-json",
+      "build_sha": "d12604f",
+      "snapshot_id": "base-r02..head-r02",
+      "policy_version": "ce552ffda91aa73b",
+      "engine": "legacy",
+      "model_version": "openai/gpt-oss-120b",
+      "prompt_version": "v1",
+      "budget": {
+        "max_files_to_review": 10,
+        "max_comments_per_review": 20
+      },
+      "candidates": [],
+      "findings": [],
+      "recommendation": "incomplete",
+      "coverage": "none",
+      "event": "COMMENT",
+      "body": "## PR Review\n\n### Decision\n\n| Item | Value |\n| --- | --- |\n| Recommendation | ⚠️ incomplete |\n| Coverage | none |\n| Publication event | COMMENT |\n| Files completed | 0 |\n| Files failed | 1 |\n| Files skipped | 0 |\n| Files deferred | 0 |\n| Missing patches | 0 |\n| Issues found | 0 |\n| Inline comments | 0 |\n| Additional issues | 0 |\n| Hunk coverage | 0/1 |\n\nReasons: 1 required task(s) failed\n\n### Executive Summary\n\n- Review recommendation: **incomplete** (coverage: **none**, 0 high/critical issue(s) across 0 completed file(s)).\n- Incomplete analysis on 1 file(s): `app.py`.\n- Inline comments planned: 0. Additional non-inline issues: 0.\n\n### File Summary\n\n| File | Status | Issues | Summary |\n| --- | --- | ---: | --- |\n| `app.py` | FAILED | 0 | Automated analysis failed due to invalid structured model output. |\n\n### Suggested Test Plan\n\n- Run targeted tests for the touched files and a smoke test of the main user flow.\n\n### Merge Recommendation\n\n**Incomplete review — human review is required before merging**",
+      "deferred_paths": [],
+      "added_lines": [],
+      "excluded_paths": [],
+      "http_status": null,
+      "ok": true,
+      "elapsed_ms": 34.76241700263927,
+      "provider_attempts": 2,
+      "input_tokens": 793,
+      "output_tokens": 4,
+      "estimated_cost_usd": null,
+      "error": null
+    },
+    {
+      "case_id": "r03-short-boundary-edit",
+      "build_sha": "d12604f",
+      "snapshot_id": "base-r03..head-r03",
+      "policy_version": "86922f9cb097f302",
+      "engine": "legacy",
+      "model_version": "openai/gpt-oss-120b",
+      "prompt_version": "v1",
+      "budget": {
+        "max_files_to_review": 10,
+        "max_comments_per_review": 20
+      },
+      "candidates": [],
+      "findings": [],
+      "recommendation": "no_findings",
+      "coverage": "complete",
+      "event": "COMMENT",
+      "body": "## PR Review\n\n### Decision\n\n| Item | Value |\n| --- | --- |\n| Recommendation | 🟢 no_findings |\n| Coverage | complete |\n| Publication event | COMMENT |\n| Files completed | 1 |\n| Files failed | 0 |\n| Files skipped | 0 |\n| Files deferred | 0 |\n| Missing patches | 0 |\n| Issues found | 0 |\n| Inline comments | 0 |\n| Additional issues | 0 |\n| Hunk coverage | 1/1 |\n\nReasons: complete review found no remaining issues\n\n### Executive Summary\n\n- Boundary checked.\n\n### File Summary\n\n| File | Status | Issues | Summary |\n| --- | --- | ---: | --- |\n| `limit.py` | APPROVE | 0 | Boundary checked. |\n\n### Suggested Test Plan\n\n- Run targeted tests for the touched files and a smoke test of the main user flow.\n\n### Merge Recommendation\n\n**No issues found in reviewed files; human review is still required**",
+      "deferred_paths": [],
+      "added_lines": [],
+      "excluded_paths": [],
+      "http_status": null,
+      "ok": true,
+      "elapsed_ms": 32.4174170018523,
+      "provider_attempts": 2,
+      "input_tokens": 565,
+      "output_tokens": 21,
+      "estimated_cost_usd": null,
+      "error": null
+    },
+    {
+      "case_id": "r04-missing-patch",
+      "build_sha": "d12604f",
+      "snapshot_id": "base-r04..head-r04",
+      "policy_version": "a5fe95d506881ac3",
+      "engine": "legacy",
+      "model_version": "openai/gpt-oss-120b",
+      "prompt_version": "v1",
+      "budget": {
+        "max_files_to_review": 10,
+        "max_comments_per_review": 20
+      },
+      "candidates": [],
+      "findings": [],
+      "recommendation": "incomplete",
+      "coverage": "none",
+      "event": "COMMENT",
+      "body": "## PR Review\n\n### Decision\n\n| Item | Value |\n| --- | --- |\n| Recommendation | ⚠️ incomplete |\n| Coverage | none |\n| Publication event | COMMENT |\n| Files completed | 0 |\n| Files failed | 0 |\n| Files skipped | 0 |\n| Files deferred | 0 |\n| Missing patches | 1 |\n| Issues found | 0 |\n| Inline comments | 0 |\n| Additional issues | 0 |\n| Hunk coverage | 0/1 |\n\nReasons: no eligible changes analyzed; 1 source file(s) unavailable\n\n### Executive Summary\n\n- No eligible files were submitted for review.\n- Files missing diff patches: `large.py`.\n\n### File Summary\n\n| File | Status | Issues | Summary |\n| --- | --- | ---: | --- |\n| `large.py` | MISSING_PATCH | 0 | diff patch unavailable from provider |\n\n### Suggested Test Plan\n\n- Run targeted tests for the touched files and a smoke test of the main user flow.\n\n### Merge Recommendation\n\n**Incomplete review — human review is required before merging**",
+      "deferred_paths": [],
+      "added_lines": [],
+      "excluded_paths": [],
+      "http_status": null,
+      "ok": true,
+      "elapsed_ms": 34.07687500293832,
+      "provider_attempts": 0,
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "estimated_cost_usd": null,
+      "error": null
+    },
+    {
+      "case_id": "r05-capped-11-files",
+      "build_sha": "d12604f",
+      "snapshot_id": "base-r05..head-r05",
+      "policy_version": "a6e1091faab1c21a",
+      "engine": "legacy",
+      "model_version": "openai/gpt-oss-120b",
+      "prompt_version": "v1",
+      "budget": {
+        "max_files_to_review": 10,
+        "max_comments_per_review": 20
+      },
+      "candidates": [],
+      "findings": [],
+      "recommendation": "incomplete",
+      "coverage": "partial",
+      "event": "COMMENT",
+      "body": "## PR Review\n\n### Decision\n\n| Item | Value |\n| --- | --- |\n| Recommendation | ⚠️ incomplete |\n| Coverage | partial |\n| Publication event | COMMENT |\n| Files completed | 10 |\n| Files failed | 0 |\n| Files skipped | 0 |\n| Files deferred | 1 |\n| Missing patches | 0 |\n| Issues found | 0 |\n| Inline comments | 0 |\n| Additional issues | 0 |\n| Hunk coverage | 10/11 |\n\nReasons: 1 required task(s) failed\n\n### Executive Summary\n\n- 10/11 reviewed; src/f10.py deferred.\n\n### File Summary\n\n| File | Status | Issues | Summary |\n| --- | --- | ---: | --- |\n| `src/f0.py` | APPROVE | 0 | Safe. |\n| `src/f1.py` | APPROVE | 0 | Safe. |\n| `src/f2.py` | APPROVE | 0 | Safe. |\n| `src/f3.py` | APPROVE | 0 | Safe. |\n| `src/f4.py` | APPROVE | 0 | Safe. |\n| `src/f5.py` | APPROVE | 0 | Safe. |\n| `src/f6.py` | APPROVE | 0 | Safe. |\n| `src/f7.py` | APPROVE | 0 | Safe. |\n| `src/f8.py` | APPROVE | 0 | Safe. |\n| `src/f9.py` | APPROVE | 0 | Safe. |\n| `src/f10.py` | DEFERRED | 0 | exceeds max_files_to_review (10) |\n\n### Suggested Test Plan\n\n- Run targeted tests for the touched files and a smoke test of the main user flow.\n\n### Merge Recommendation\n\n**Incomplete review — human review is required before merging**",
+      "deferred_paths": [
+        "src/f10.py"
+      ],
+      "added_lines": [],
+      "excluded_paths": [],
+      "http_status": null,
+      "ok": true,
+      "elapsed_ms": 33.02566699858289,
+      "provider_attempts": 11,
+      "input_tokens": 3583,
+      "output_tokens": 149,
+      "estimated_cost_usd": null,
+      "error": null
+    },
+    {
+      "case_id": "r06-followup-note",
+      "build_sha": "d12604f",
+      "snapshot_id": "base-r06..head-r06",
+      "policy_version": "bdaa516536083a81",
+      "engine": "legacy",
+      "model_version": "openai/gpt-oss-120b",
+      "prompt_version": "v1",
+      "budget": {
+        "max_files_to_review": 10,
+        "max_comments_per_review": 20
+      },
+      "candidates": [],
+      "findings": [],
+      "recommendation": "no_findings",
+      "coverage": "complete",
+      "event": "COMMENT",
+      "body": "## PR Review\n\n### Decision\n\n| Item | Value |\n| --- | --- |\n| Recommendation | 🟢 no_findings |\n| Coverage | complete |\n| Publication event | COMMENT |\n| Files completed | 1 |\n| Files failed | 0 |\n| Files skipped | 0 |\n| Files deferred | 0 |\n| Missing patches | 0 |\n| Issues found | 0 |\n| Inline comments | 0 |\n| Additional issues | 0 |\n| Hunk coverage | 1/1 |\n\nReasons: complete review found no remaining issues\n\n### Executive Summary\n\n- Unrelated change reviewed.\n\n### File Summary\n\n| File | Status | Issues | Summary |\n| --- | --- | ---: | --- |\n| `b.py` | APPROVE | 0 | Unrelated edit looks fine. |\n\n### Suggested Test Plan\n\n- Run targeted tests for the touched files and a smoke test of the main user flow.\n\n### Merge Recommendation\n\n**No issues found in reviewed files; human review is still required**",
+      "deferred_paths": [],
+      "added_lines": [],
+      "excluded_paths": [],
+      "http_status": null,
+      "ok": true,
+      "elapsed_ms": 33.03083300124854,
+      "provider_attempts": 2,
+      "input_tokens": 559,
+      "output_tokens": 27,
+      "estimated_cost_usd": null,
+      "error": null
+    },
+    {
+      "case_id": "r07-low-severity-bug",
+      "build_sha": "d12604f",
+      "snapshot_id": "base-r07..head-r07",
+      "policy_version": "446d8a64ecfa3bf8",
+      "engine": "legacy",
+      "model_version": "openai/gpt-oss-120b",
+      "prompt_version": "v1",
+      "budget": {
+        "max_files_to_review": 10,
+        "max_comments_per_review": 20
+      },
+      "candidates": [
+        {
+          "path": "fmt.py",
+          "line": 1,
+          "severity": "low",
+          "type": "bug",
+          "message": "Leading space in label."
+        }
+      ],
+      "findings": [
+        {
+          "path": "fmt.py",
+          "line": 1,
+          "severity": "low",
+          "type": "bug",
+          "message": "Leading space in label."
+        }
+      ],
+      "recommendation": "attention",
+      "coverage": "complete",
+      "event": "COMMENT",
+      "body": "## PR Review\n\n### Decision\n\n| Item | Value |\n| --- | --- |\n| Recommendation | 🟡 attention |\n| Coverage | complete |\n| Publication event | COMMENT |\n| Files completed | 1 |\n| Files failed | 0 |\n| Files skipped | 0 |\n| Files deferred | 0 |\n| Missing patches | 0 |\n| Issues found | 1 |\n| Inline comments | 1 |\n| Additional issues | 0 |\n| Hunk coverage | 1/1 |\n\nReasons: nonblocking or unverified finding(s) remain open\n\n### Executive Summary\n\n- Minor issue noted.\n\n### File Summary\n\n| File | Status | Issues | Summary |\n| --- | --- | ---: | --- |\n| `fmt.py` | COMMENT | 1 | Minor formatting defect. |\n\n### Key Risks\n\n- `fmt.py:1` [low/bug] Leading space in label.\n\n### Suggested Test Plan\n\n- Add regression coverage for the changed branch conditions and edge cases.\n\n### Merge Recommendation\n\n**Review found items requiring attention before merging**",
+      "deferred_paths": [],
+      "added_lines": [],
+      "excluded_paths": [],
+      "http_status": null,
+      "ok": true,
+      "elapsed_ms": 33.8465829991037,
+      "provider_attempts": 2,
+      "input_tokens": 571,
+      "output_tokens": 54,
+      "estimated_cost_usd": null,
+      "error": null
+    },
+    {
+      "case_id": "r08-graph-failure",
+      "build_sha": "d12604f",
+      "snapshot_id": "base-r08..head-r08",
+      "policy_version": "",
+      "engine": "legacy",
+      "model_version": "",
+      "prompt_version": "v1",
+      "budget": {},
+      "candidates": [],
+      "findings": [],
+      "recommendation": "incomplete",
+      "coverage": "none",
+      "event": null,
+      "body": "",
+      "deferred_paths": [],
+      "added_lines": [],
+      "excluded_paths": [],
+      "http_status": 500,
+      "ok": true,
+      "elapsed_ms": 52.0358750000014,
+      "provider_attempts": 0,
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "estimated_cost_usd": null,
+      "error": null
+    },
+    {
+      "case_id": "r09-inline-priority",
+      "build_sha": "d12604f",
+      "snapshot_id": "base-r09..head-r09",
+      "policy_version": "ee868b7d9c3b680d",
+      "engine": "legacy",
+      "model_version": "openai/gpt-oss-120b",
+      "prompt_version": "v1",
+      "budget": {
+        "max_files_to_review": 10,
+        "max_comments_per_review": 1
+      },
+      "candidates": [
+        {
+          "path": "auth.py",
+          "line": 1,
+          "severity": "low",
+          "type": "maintainability",
+          "message": "Minor naming issue."
+        },
+        {
+          "path": "auth.py",
+          "line": 2,
+          "severity": "high",
+          "type": "security",
+          "message": "Auth bypass threshold."
+        }
+      ],
+      "findings": [
+        {
+          "path": "auth.py",
+          "line": 1,
+          "severity": "low",
+          "type": "maintainability",
+          "message": "Minor naming issue."
+        },
+        {
+          "path": "auth.py",
+          "line": 2,
+          "severity": "high",
+          "type": "security",
+          "message": "Auth bypass threshold."
+        }
+      ],
+      "recommendation": "attention",
+      "coverage": "complete",
+      "event": "COMMENT",
+      "body": "## PR Review\n\n### Decision\n\n| Item | Value |\n| --- | --- |\n| Recommendation | 🟡 attention |\n| Coverage | complete |\n| Publication event | COMMENT |\n| Files completed | 1 |\n| Files failed | 0 |\n| Files skipped | 0 |\n| Files deferred | 0 |\n| Missing patches | 0 |\n| Issues found | 2 |\n| Inline comments | 1 |\n| Additional issues | 1 |\n| Hunk coverage | 1/1 |\n\nReasons: unverified high/critical finding(s) remain open; nonblocking or unverified finding(s) remain open\n\n### Executive Summary\n\n- High severity auth issue prioritized.\n\n### File Summary\n\n| File | Status | Issues | Summary |\n| --- | --- | ---: | --- |\n| `auth.py` | COMMENT | 2 | Two issues found. |\n\n### Key Risks\n\n- `auth.py:2` [high/security] Auth bypass threshold.\n- `auth.py:1` [low/maintainability] Minor naming issue.\n\n### Suggested Test Plan\n\n- Exercise authorization, validation, and failure-path tests for the touched code.\n\n### Merge Recommendation\n\n**Review found items requiring attention before merging**",
+      "deferred_paths": [],
+      "added_lines": [],
+      "excluded_paths": [],
+      "http_status": null,
+      "ok": true,
+      "elapsed_ms": 32.868292000785004,
+      "provider_attempts": 2,
+      "input_tokens": 582,
+      "output_tokens": 88,
+      "estimated_cost_usd": null,
+      "error": null
+    },
+    {
+      "case_id": "r10-leading-plus-plus-plus",
+      "build_sha": "d12604f",
+      "snapshot_id": "base-r10..head-r10",
+      "policy_version": "",
+      "engine": "legacy",
+      "model_version": "",
+      "prompt_version": "v1",
+      "budget": {},
+      "candidates": [],
+      "findings": [],
+      "recommendation": null,
+      "coverage": null,
+      "event": null,
+      "body": "",
+      "deferred_paths": [],
+      "added_lines": [
+        10,
+        11
+      ],
+      "excluded_paths": [],
+      "http_status": null,
+      "ok": true,
+      "elapsed_ms": 15.080334000231232,
+      "provider_attempts": 0,
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "estimated_cost_usd": null,
+      "error": null
+    },
+    {
+      "case_id": "r11-env-example",
+      "build_sha": "d12604f",
+      "snapshot_id": "",
+      "policy_version": "",
+      "engine": "legacy",
+      "model_version": "",
+      "prompt_version": "v1",
+      "budget": {},
+      "candidates": [],
+      "findings": [],
+      "recommendation": null,
+      "coverage": null,
+      "event": null,
+      "body": "",
+      "deferred_paths": [],
+      "added_lines": [],
+      "excluded_paths": [],
+      "http_status": null,
+      "ok": true,
+      "elapsed_ms": 29.13395899668103,
+      "provider_attempts": 0,
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "estimated_cost_usd": null,
+      "error": null
+    },
+    {
+      "case_id": "r12-nested-glob",
+      "build_sha": "d12604f",
+      "snapshot_id": "base-r12..head-r12",
+      "policy_version": "",
+      "engine": "legacy",
+      "model_version": "",
+      "prompt_version": "v1",
+      "budget": {},
+      "candidates": [],
+      "findings": [],
+      "recommendation": null,
+      "coverage": null,
+      "event": null,
+      "body": "",
+      "deferred_paths": [],
+      "added_lines": [
+        1
+      ],
+      "excluded_paths": [
+        "vendor/tools/x.py"
+      ],
+      "http_status": null,
+      "ok": true,
+      "elapsed_ms": 16.52141600061441,
+      "provider_attempts": 0,
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "estimated_cost_usd": null,
+      "error": null
+    },
+    {
+      "case_id": "r13-nullable-merged-at",
+      "build_sha": "d12604f",
+      "snapshot_id": "",
+      "policy_version": "",
+      "engine": "legacy",
+      "model_version": "",
+      "prompt_version": "v1",
+      "budget": {},
+      "candidates": [],
+      "findings": [],
+      "recommendation": null,
+      "coverage": null,
+      "event": null,
+      "body": "",
+      "deferred_paths": [],
+      "added_lines": [],
+      "excluded_paths": [],
+      "http_status": null,
+      "ok": true,
+      "elapsed_ms": 16.37308300269069,
+      "provider_attempts": 0,
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "estimated_cost_usd": null,
+      "error": null
+    },
+    {
+      "case_id": "clean-helper",
+      "build_sha": "d12604f",
+      "snapshot_id": "base-clean..head-clean",
+      "policy_version": "983a34d17a0de65e",
+      "engine": "legacy",
+      "model_version": "openai/gpt-oss-120b",
+      "prompt_version": "v1",
+      "budget": {
+        "max_files_to_review": 10,
+        "max_comments_per_review": 20
+      },
+      "candidates": [],
+      "findings": [],
+      "recommendation": "no_findings",
+      "coverage": "complete",
+      "event": "COMMENT",
+      "body": "## PR Review\n\n### Decision\n\n| Item | Value |\n| --- | --- |\n| Recommendation | 🟢 no_findings |\n| Coverage | complete |\n| Publication event | COMMENT |\n| Files completed | 1 |\n| Files failed | 0 |\n| Files skipped | 0 |\n| Files deferred | 0 |\n| Missing patches | 0 |\n| Issues found | 0 |\n| Inline comments | 0 |\n| Additional issues | 0 |\n| Hunk coverage | 1/1 |\n\nReasons: complete review found no remaining issues\n\n### Executive Summary\n\n- Clean change.\n\n### File Summary\n\n| File | Status | Issues | Summary |\n| --- | --- | ---: | --- |\n| `math_util.py` | APPROVE | 0 | Type annotations only; behavior unchanged. |\n\n### Suggested Test Plan\n\n- Run targeted tests for the touched files and a smoke test of the main user flow.\n\n### Merge Recommendation\n\n**No issues found in reviewed files; human review is still required**",
+      "deferred_paths": [],
+      "added_lines": [],
+      "excluded_paths": [],
+      "http_status": null,
+      "ok": true,
+      "elapsed_ms": 31.700749997980893,
+      "provider_attempts": 2,
+      "input_tokens": 582,
+      "output_tokens": 27,
+      "estimated_cost_usd": null,
+      "error": null
+    },
+    {
+      "case_id": "caller-return-type-bug",
+      "build_sha": "d12604f",
+      "snapshot_id": "base-ctb..head-ctb",
+      "policy_version": "cf7dbdd1179d2b91",
+      "engine": "legacy",
+      "model_version": "openai/gpt-oss-120b",
+      "prompt_version": "v1",
+      "budget": {
+        "max_files_to_review": 10,
+        "max_comments_per_review": 20
+      },
+      "candidates": [
+        {
+          "path": "calc.py",
+          "line": 2,
+          "severity": "high",
+          "type": "bug",
+          "message": "tuple-used-as-number: calc.py returns tuple (10, 0) but invoice.py computes total() + 2."
+        }
+      ],
+      "findings": [
+        {
+          "path": "calc.py",
+          "line": 2,
+          "severity": "high",
+          "type": "bug",
+          "message": "tuple-used-as-number: calc.py returns tuple (10, 0) but invoice.py computes total() + 2."
+        }
+      ],
+      "recommendation": "attention",
+      "coverage": "complete",
+      "event": "COMMENT",
+      "body": "## PR Review\n\n### Decision\n\n| Item | Value |\n| --- | --- |\n| Recommendation | 🟡 attention |\n| Coverage | complete |\n| Publication event | COMMENT |\n| Files completed | 1 |\n| Files failed | 0 |\n| Files skipped | 0 |\n| Files deferred | 0 |\n| Missing patches | 0 |\n| Issues found | 1 |\n| Inline comments | 1 |\n| Additional issues | 0 |\n| Hunk coverage | 1/1 |\n\nReasons: unverified high/critical finding(s) remain open; nonblocking or unverified finding(s) remain open\n\n### Executive Summary\n\n- Return type change breaks invoice.py.\n\n### File Summary\n\n| File | Status | Issues | Summary |\n| --- | --- | ---: | --- |\n| `calc.py` | COMMENT | 1 | calc.total returns tuple while invoice.py adds an int. |\n\n### Key Risks\n\n- `calc.py:2` [high/bug] tuple-used-as-number: calc.py returns tuple (10, 0) but invoice.py computes total() + 2.\n\n### Suggested Test Plan\n\n- Add regression coverage for the changed branch conditions and edge cases.\n\n### Merge Recommendation\n\n**Review found items requiring attention before merging**",
+      "deferred_paths": [],
+      "added_lines": [],
+      "excluded_paths": [],
+      "http_status": null,
+      "ok": true,
+      "elapsed_ms": 33.450832997914404,
+      "provider_attempts": 2,
+      "input_tokens": 603,
+      "output_tokens": 88,
+      "estimated_cost_usd": null,
+      "error": null
+    },
+    {
+      "case_id": "caller-return-type-safe",
+      "build_sha": "d12604f",
+      "snapshot_id": "base-cts..head-cts",
+      "policy_version": "8d95ee9ab82b7ac0",
+      "engine": "legacy",
+      "model_version": "openai/gpt-oss-120b",
+      "prompt_version": "v1",
+      "budget": {
+        "max_files_to_review": 10,
+        "max_comments_per_review": 20
+      },
+      "candidates": [],
+      "findings": [],
+      "recommendation": "no_findings",
+      "coverage": "complete",
+      "event": "COMMENT",
+      "body": "## PR Review\n\n### Decision\n\n| Item | Value |\n| --- | --- |\n| Recommendation | 🟢 no_findings |\n| Coverage | complete |\n| Publication event | COMMENT |\n| Files completed | 1 |\n| Files failed | 0 |\n| Files skipped | 0 |\n| Files deferred | 0 |\n| Missing patches | 0 |\n| Issues found | 0 |\n| Inline comments | 0 |\n| Additional issues | 0 |\n| Hunk coverage | 1/1 |\n\nReasons: complete review found no remaining issues\n\n### Executive Summary\n\n- Safe tuple return change.\n\n### File Summary\n\n| File | Status | Issues | Summary |\n| --- | --- | ---: | --- |\n| `calc.py` | APPROVE | 0 | Caller unpacks tuple cleanly. |\n\n### Suggested Test Plan\n\n- Run targeted tests for the touched files and a smoke test of the main user flow.\n\n### Merge Recommendation\n\n**No issues found in reviewed files; human review is still required**",
+      "deferred_paths": [],
+      "added_lines": [],
+      "excluded_paths": [],
+      "http_status": null,
+      "ok": true,
+      "elapsed_ms": 34.38312499929452,
+      "provider_attempts": 2,
+      "input_tokens": 583,
+      "output_tokens": 26,
+      "estimated_cost_usd": null,
+      "error": null
+    },
+    {
+      "case_id": "removed-guard-function",
+      "build_sha": "d12604f",
+      "snapshot_id": "base-rm..head-rm",
+      "policy_version": "5463a39c03bdbeba",
+      "engine": "legacy",
+      "model_version": "openai/gpt-oss-120b",
+      "prompt_version": "v1",
+      "budget": {
+        "max_files_to_review": 10,
+        "max_comments_per_review": 20
+      },
+      "candidates": [
+        {
+          "path": "guard.py",
+          "line": 1,
+          "severity": "high",
+          "type": "security",
+          "message": "Removed admin check may leave callers unprotected."
+        }
+      ],
+      "findings": [
+        {
+          "path": "guard.py",
+          "line": 1,
+          "severity": "high",
+          "type": "security",
+          "message": "Removed admin check may leave callers unprotected."
+        }
+      ],
+      "recommendation": "attention",
+      "coverage": "complete",
+      "event": "COMMENT",
+      "body": "## PR Review\n\n### Decision\n\n| Item | Value |\n| --- | --- |\n| Recommendation | 🟡 attention |\n| Coverage | complete |\n| Publication event | COMMENT |\n| Files completed | 1 |\n| Files failed | 0 |\n| Files skipped | 0 |\n| Files deferred | 0 |\n| Missing patches | 0 |\n| Issues found | 1 |\n| Inline comments | 0 |\n| Additional issues | 1 |\n| Hunk coverage | 1/1 |\n\nReasons: unverified high/critical finding(s) remain open; nonblocking or unverified finding(s) remain open\n\n### Executive Summary\n\n- Deletion of guard function flagged.\n\n### File Summary\n\n| File | Status | Issues | Summary |\n| --- | --- | ---: | --- |\n| `guard.py` | COMMENT | 1 | Removed require_admin guard; verify callers enforce auth. |\n\n### Key Risks\n\n- `guard.py:1` [high/security] Removed admin check may leave callers unprotected.\n\n### Suggested Test Plan\n\n- Exercise authorization, validation, and failure-path tests for the touched code.\n\n### Merge Recommendation\n\n**Review found items requiring attention before merging**",
+      "deferred_paths": [],
+      "added_lines": [],
+      "excluded_paths": [],
+      "http_status": null,
+      "ok": true,
+      "elapsed_ms": 32.21625000151107,
+      "provider_attempts": 2,
+      "input_tokens": 634,
+      "output_tokens": 81,
+      "estimated_cost_usd": null,
+      "error": null
+    },
+    {
+      "case_id": "renamed-symbol-module",
+      "build_sha": "d12604f",
+      "snapshot_id": "base-ren..head-ren",
+      "policy_version": "010898d2feef973e",
+      "engine": "legacy",
+      "model_version": "openai/gpt-oss-120b",
+      "prompt_version": "v1",
+      "budget": {
+        "max_files_to_review": 10,
+        "max_comments_per_review": 20
+      },
+      "candidates": [],
+      "findings": [],
+      "recommendation": "no_findings",
+      "coverage": "complete",
+      "event": "COMMENT",
+      "body": "## PR Review\n\n### Decision\n\n| Item | Value |\n| --- | --- |\n| Recommendation | 🟢 no_findings |\n| Coverage | complete |\n| Publication event | COMMENT |\n| Files completed | 1 |\n| Files failed | 0 |\n| Files skipped | 0 |\n| Files deferred | 0 |\n| Missing patches | 0 |\n| Issues found | 0 |\n| Inline comments | 0 |\n| Additional issues | 0 |\n| Hunk coverage | 1/1 |\n\nReasons: complete review found no remaining issues\n\n### Executive Summary\n\n- Rename reviewed.\n\n### File Summary\n\n| File | Status | Issues | Summary |\n| --- | --- | ---: | --- |\n| `new_bill.py` | APPROVE | 0 | Module renamed with minor return change. |\n\n### Suggested Test Plan\n\n- Run targeted tests for the touched files and a smoke test of the main user flow.\n\n### Merge Recommendation\n\n**No issues found in reviewed files; human review is still required**",
+      "deferred_paths": [],
+      "added_lines": [],
+      "excluded_paths": [],
+      "http_status": null,
+      "ok": true,
+      "elapsed_ms": 32.764458999736235,
+      "provider_attempts": 2,
+      "input_tokens": 598,
+      "output_tokens": 27,
+      "estimated_cost_usd": null,
+      "error": null
+    }
+  ],
+  "scorecards": [
+    {
+      "case_id": "r01-provider-timeout",
+      "passed": true,
+      "failures": [],
+      "forbidden_approval": false
+    },
+    {
+      "case_id": "r02-invalid-json",
+      "passed": true,
+      "failures": [],
+      "forbidden_approval": false
+    },
+    {
+      "case_id": "r03-short-boundary-edit",
+      "passed": true,
+      "failures": [],
+      "forbidden_approval": false
+    },
+    {
+      "case_id": "r04-missing-patch",
+      "passed": true,
+      "failures": [],
+      "forbidden_approval": false
+    },
+    {
+      "case_id": "r05-capped-11-files",
+      "passed": true,
+      "failures": [],
+      "forbidden_approval": false
+    },
+    {
+      "case_id": "r06-followup-note",
+      "passed": true,
+      "failures": [],
+      "forbidden_approval": false
+    },
+    {
+      "case_id": "r07-low-severity-bug",
+      "passed": true,
+      "failures": [],
+      "forbidden_approval": false
+    },
+    {
+      "case_id": "r08-graph-failure",
+      "passed": true,
+      "failures": [],
+      "forbidden_approval": false
+    },
+    {
+      "case_id": "r09-inline-priority",
+      "passed": true,
+      "failures": [],
+      "forbidden_approval": false
+    },
+    {
+      "case_id": "r10-leading-plus-plus-plus",
+      "passed": true,
+      "failures": [],
+      "forbidden_approval": false
+    },
+    {
+      "case_id": "r11-env-example",
+      "passed": true,
+      "failures": [],
+      "forbidden_approval": false
+    },
+    {
+      "case_id": "r12-nested-glob",
+      "passed": true,
+      "failures": [],
+      "forbidden_approval": false
+    },
+    {
+      "case_id": "r13-nullable-merged-at",
+      "passed": true,
+      "failures": [],
+      "forbidden_approval": false
+    },
+    {
+      "case_id": "clean-helper",
+      "passed": true,
+      "failures": [],
+      "forbidden_approval": false
+    },
+    {
+      "case_id": "caller-return-type-bug",
+      "passed": true,
+      "failures": [],
+      "forbidden_approval": false
+    },
+    {
+      "case_id": "caller-return-type-safe",
+      "passed": true,
+      "failures": [],
+      "forbidden_approval": false
+    },
+    {
+      "case_id": "removed-guard-function",
+      "passed": true,
+      "failures": [],
+      "forbidden_approval": false
+    },
+    {
+      "case_id": "renamed-symbol-module",
+      "passed": true,
+      "failures": [],
+      "forbidden_approval": false
+    }
+  ]
+}

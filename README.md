@@ -89,6 +89,9 @@ PORT=3000
 NODE_ENV=production
 LOG_LEVEL=INFO
 LOG_FORMAT=plain
+PUBLICATION_MODE=advisory             # deployment-only: off | shadow | advisory | blocking | approval (cannot be raised by repo config)
+REVIEW_ENGINE=legacy                  # legacy | pydantic_ai
+ALLOWED_FALLBACK_PROVIDERS=           # optional tenant allowlist (e.g. openai,groq)
 MAX_FILES_TO_REVIEW=10
 MAX_FILE_SIZE_KB=100
 REVIEW_TIMEOUT_MS=30000
@@ -125,6 +128,7 @@ Create a GitHub App with:
 - Subscribed webhook events:
   - `Pull request`
   - `Pull request review comment`
+  - `Issue comment` (for `/staff-review` PR conversation commands)
 
 Webhook URL:
 
@@ -168,7 +172,8 @@ Deploy requirements:
 Current Vercel note:
 
 - the app now builds on Vercel with the FastAPI entrypoint
-- for production reliability, webhook processing on Vercel should ideally avoid relying on post-response background tasks
+- when `DATABASE_URL` is configured, `POST /webhook` validates and returns `202 accepted` after committing to PostgreSQL; a web process alone cannot consume queued jobs, so run `python -m pr_review_agent.worker` separately (e.g. via Docker Compose, Render worker, or Railway worker)
+- apply additive SQL migrations under `migrations/` before starting workers; new worker deployments default to `PUBLICATION_MODE=shadow` until recovery checks pass
 
 ## Bot Controls
 

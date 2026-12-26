@@ -38,6 +38,22 @@ async def health() -> JSONResponse:
     return handler.health_response()
 
 
+@app.get("/ready")
+async def ready() -> JSONResponse:
+    db_ok = await context.job_store.check_ready()
+    missing = context.settings.missing_runtime_variables()
+    is_ready = db_ok and not missing
+    return JSONResponse(
+        {
+            "status": "ready" if is_ready else "not_ready",
+            "database_ready": db_ok,
+            "durable_queue": context.durable_queue_enabled,
+            "missing_configuration": list(missing),
+        },
+        status_code=200 if is_ready else 503,
+    )
+
+
 @app.post("/webhook")
 async def webhook(request: Request) -> JSONResponse:
     return await handler.handle_webhook(request)

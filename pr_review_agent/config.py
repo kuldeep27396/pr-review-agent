@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import tomllib
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import Field, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
 DEFAULT_REVIEWABLE_EXTENSIONS = frozenset(
@@ -73,41 +75,66 @@ class Settings(BaseSettings):
     environment: str = Field(default="production", validation_alias="NODE_ENV")
     log_level: str = Field(default="INFO", validation_alias="LOG_LEVEL")
     log_format: Literal["plain", "json"] = Field(default="plain", validation_alias="LOG_FORMAT")
-    max_files_to_review: int = Field(default=10, validation_alias="MAX_FILES_TO_REVIEW")
-    max_file_size_kb: int = Field(default=100, validation_alias="MAX_FILE_SIZE_KB")
-    review_timeout_ms: int = Field(default=30000, validation_alias="REVIEW_TIMEOUT_MS")
-    max_patch_chars: int = Field(default=12000, validation_alias="MAX_PATCH_CHARS")
-    max_file_context_chars: int = Field(default=8000, validation_alias="MAX_FILE_CONTEXT_CHARS")
-    max_comments_per_review: int = Field(default=20, validation_alias="MAX_COMMENTS_PER_REVIEW")
+    database_url: str | None = Field(default=None, validation_alias="DATABASE_URL")
+    worker_lease_seconds: int = Field(default=60, ge=5, validation_alias="WORKER_LEASE_SECONDS")
+    worker_heartbeat_seconds: int = Field(default=20, ge=1, validation_alias="WORKER_HEARTBEAT_SECONDS")
+    worker_max_attempts: int = Field(default=3, ge=1, validation_alias="WORKER_MAX_ATTEMPTS")
+    max_concurrent_per_installation: int = Field(
+        default=2, ge=1, validation_alias="MAX_CONCURRENT_PER_INSTALLATION"
+    )
+    publication_mode: Literal["off", "shadow", "advisory", "blocking", "approval"] = Field(
+        default="advisory",
+        validation_alias="PUBLICATION_MODE",
+    )
+    review_engine: Literal["legacy", "pydantic_ai"] = Field(
+        default="legacy",
+        validation_alias="REVIEW_ENGINE",
+    )
+    allowed_fallback_providers: Annotated[tuple[str, ...], NoDecode] = Field(
+        default_factory=tuple,
+        validation_alias="ALLOWED_FALLBACK_PROVIDERS",
+    )
+    max_files_to_review: int = Field(default=10, ge=1, validation_alias="MAX_FILES_TO_REVIEW")
+    max_file_size_kb: int = Field(default=100, ge=1, validation_alias="MAX_FILE_SIZE_KB")
+    review_timeout_ms: int = Field(default=30000, ge=1, validation_alias="REVIEW_TIMEOUT_MS")
+    max_patch_chars: int = Field(default=12000, ge=1, validation_alias="MAX_PATCH_CHARS")
+    max_file_context_chars: int = Field(default=8000, ge=1, validation_alias="MAX_FILE_CONTEXT_CHARS")
+    max_comments_per_review: int = Field(default=20, ge=0, validation_alias="MAX_COMMENTS_PER_REVIEW")
     review_simple_changes: bool = Field(default=False, validation_alias="REVIEW_SIMPLE_CHANGES")
     post_review_summary: bool = Field(default=True, validation_alias="POST_REVIEW_SUMMARY")
     enable_incremental_reviews: bool = Field(default=True, validation_alias="ENABLE_INCREMENTAL_REVIEWS")
     enable_conversation: bool = Field(default=True, validation_alias="ENABLE_CONVERSATION")
     enable_test_plan: bool = Field(default=True, validation_alias="ENABLE_TEST_PLAN")
     config_file_path: str = Field(default=".pr_review_agent.toml", validation_alias="CONFIG_FILE_PATH")
-    delivery_ttl_seconds: int = Field(default=900, validation_alias="DELIVERY_TTL_SECONDS")
-    include_patterns: tuple[str, ...] = Field(default_factory=tuple, validation_alias="INCLUDE_PATTERNS")
-    exclude_patterns: tuple[str, ...] = Field(
+    delivery_ttl_seconds: int = Field(default=900, ge=1, validation_alias="DELIVERY_TTL_SECONDS")
+    include_patterns: Annotated[tuple[str, ...], NoDecode] = Field(
+        default_factory=tuple, validation_alias="INCLUDE_PATTERNS"
+    )
+    exclude_patterns: Annotated[tuple[str, ...], NoDecode] = Field(
         default=("*.lock", "package-lock.json", "pnpm-lock.yaml", "yarn.lock"),
         validation_alias="EXCLUDE_PATTERNS",
     )
-    bot_aliases: tuple[str, ...] = Field(
+    bot_aliases: Annotated[tuple[str, ...], NoDecode] = Field(
         default=("@pr-review-agent", "@agent"),
         validation_alias="BOT_ALIASES",
     )
-    ignore_keywords: tuple[str, ...] = Field(
+    ignore_keywords: Annotated[tuple[str, ...], NoDecode] = Field(
         default=("@agent ignore", "@pr-review-agent ignore"),
         validation_alias="IGNORE_KEYWORDS",
     )
-    summary_only_keywords: tuple[str, ...] = Field(
+    summary_only_keywords: Annotated[tuple[str, ...], NoDecode] = Field(
         default=("@agent summary-only", "@pr-review-agent summary-only"),
         validation_alias="SUMMARY_ONLY_KEYWORDS",
     )
-    staff_review_commands: tuple[str, ...] = Field(
+    staff_review_commands: Annotated[tuple[str, ...], NoDecode] = Field(
         default=("/staff-review",),
         validation_alias="STAFF_REVIEW_COMMANDS",
     )
-    generated_markers: tuple[str, ...] = Field(
+    authorized_rerun_associations: Annotated[tuple[str, ...], NoDecode] = Field(
+        default=("OWNER", "MEMBER", "COLLABORATOR"),
+        validation_alias="AUTHORIZED_RERUN_ASSOCIATIONS",
+    )
+    generated_markers: Annotated[tuple[str, ...], NoDecode] = Field(
         default=(
             "@generated",
             "generated by",
@@ -117,8 +144,8 @@ class Settings(BaseSettings):
         ),
         validation_alias="GENERATED_MARKERS",
     )
-    request_parallelism: int = Field(default=3, validation_alias="REQUEST_PARALLELISM")
-    webhook_actions: tuple[str, ...] = Field(
+    request_parallelism: int = Field(default=3, ge=1, validation_alias="REQUEST_PARALLELISM")
+    webhook_actions: Annotated[tuple[str, ...], NoDecode] = Field(
         default=("opened", "synchronize", "reopened", "ready_for_review"),
         validation_alias="WEBHOOK_ACTIONS",
     )
@@ -133,6 +160,8 @@ class Settings(BaseSettings):
         "ignore_keywords",
         "summary_only_keywords",
         "staff_review_commands",
+        "authorized_rerun_associations",
+        "allowed_fallback_providers",
         "generated_markers",
         "webhook_actions",
         mode="before",
@@ -142,10 +171,21 @@ class Settings(BaseSettings):
         if value is None or value == "":
             return ()
         if isinstance(value, str):
-            return tuple(item.strip() for item in value.split(",") if item.strip())
+            stripped = value.strip()
+            if not stripped:
+                return ()
+            if stripped.startswith("["):
+                try:
+                    decoded = json.loads(stripped)
+                except json.JSONDecodeError as exc:
+                    raise ValueError("Invalid JSON array for list setting") from exc
+                if not isinstance(decoded, list):
+                    raise ValueError("JSON setting must be an array")
+                return tuple(str(item).strip() for item in decoded if str(item).strip())
+            return tuple(item.strip() for item in stripped.split(",") if item.strip())
         if isinstance(value, (list, tuple, set, frozenset)):
             return tuple(str(item).strip() for item in value if str(item).strip())
-        return tuple()
+        raise ValueError("List setting must be a comma-separated string, JSON array, or sequence")
 
     @field_validator("log_level", mode="before")
     @classmethod
@@ -206,12 +246,14 @@ class Settings(BaseSettings):
             raise ValueError(f"Missing required environment variables: {', '.join(missing)}")
 
     def should_review_path(self, path: str) -> bool:
+        from pr_review_agent.diff import matches_glob
+
         suffix = Path(path).suffix.lower()
         if suffix not in self.reviewable_extensions:
             return False
-        if self.include_patterns and not any(Path(path).match(pattern) for pattern in self.include_patterns):
+        if self.include_patterns and not any(matches_glob(path, pattern) for pattern in self.include_patterns):
             return False
-        if any(Path(path).match(pattern) for pattern in self.exclude_patterns):
+        if any(matches_glob(path, pattern) for pattern in self.exclude_patterns):
             return False
         return True
 
@@ -227,19 +269,33 @@ class Settings(BaseSettings):
         lowered = text.lower()
         return any(alias.lower() in lowered for alias in self.bot_aliases)
 
+    def is_authorized_rerun_actor(self, author_association: str | None) -> bool:
+        if not author_association:
+            return False
+        allowed = {item.upper() for item in self.authorized_rerun_associations}
+        return author_association.strip().upper() in allowed
+
     def extract_staff_review_prompt(self, text: str) -> str | None:
-        stripped = text.strip()
-        lowered = stripped.lower()
+        lines = (text or "").splitlines()
+        first_idx = next((i for i, line in enumerate(lines) if line.strip()), None)
+        if first_idx is None:
+            return None
+        first_line = lines[first_idx].lstrip()
+        if first_line.startswith((">", "```", "~~~")):
+            return None
+        first_lower = first_line.lower()
+        remainder = "\n".join(lines[first_idx + 1 :]).strip()
         for command in self.staff_review_commands:
             normalized = command.strip()
             if not normalized:
                 continue
             normalized_lower = normalized.lower()
-            if lowered == normalized_lower:
-                return ""
+            if first_lower == normalized_lower:
+                return remainder
             prefix = f"{normalized_lower} "
-            if lowered.startswith(prefix):
-                return stripped[len(normalized):].strip()
+            if first_lower.startswith(prefix):
+                inline_prompt = first_line[len(normalized) :].strip()
+                return f"{inline_prompt}\n{remainder}".strip() if remainder else inline_prompt
         return None
 
     def with_overrides(self, overrides: dict[str, Any]) -> "Settings":

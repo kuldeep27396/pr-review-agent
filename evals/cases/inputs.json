@@ -1,0 +1,235 @@
+{
+  "version": "1.0.0",
+  "suite": "regression",
+  "cases": [
+    {
+      "id": "r01-provider-timeout",
+      "kind": "graph",
+      "category": "functional",
+      "title": "Pricing update",
+      "base_sha": "base-r01",
+      "head_sha": "head-r01",
+      "base": {"price.py": "price = 50\n"},
+      "head_changes": {
+        "price.py": {"status": "modified", "content": "price = 100\n", "patch": "@@ -1 +1 @@\n-price = 50\n+price = 100\n"}
+      }
+    },
+    {
+      "id": "r02-invalid-json",
+      "kind": "graph",
+      "category": "functional",
+      "title": "Invalid model JSON",
+      "base_sha": "base-r02",
+      "head_sha": "head-r02",
+      "base": {"app.py": "def run():\n    return 1\n"},
+      "head_changes": {
+        "app.py": {"status": "modified", "content": "def run():\n    return 2\n", "patch": "@@ -1,2 +1,2 @@\n def run():\n-    return 1\n+    return 2\n"}
+      }
+    },
+    {
+      "id": "r03-short-boundary-edit",
+      "kind": "graph",
+      "category": "functional",
+      "title": "Boundary comparison",
+      "base_sha": "base-r03",
+      "head_sha": "head-r03",
+      "base": {"limit.py": "def ok(x):\n    return x < 10\n"},
+      "head_changes": {
+        "limit.py": {"status": "modified", "content": "def ok(x):\n    return x <= 10\n", "patch": "@@ -1,2 +1,2 @@\n def ok(x):\n-    return x < 10\n+    return x <= 10\n"}
+      }
+    },
+    {
+      "id": "r04-missing-patch",
+      "kind": "graph",
+      "category": "functional",
+      "title": "Missing patch file",
+      "base_sha": "base-r04",
+      "head_sha": "head-r04",
+      "base": {},
+      "head_changes": {
+        "large.py": {"status": "modified", "content": "", "patch": ""}
+      }
+    },
+    {
+      "id": "r05-capped-11-files",
+      "kind": "graph",
+      "category": "functional",
+      "title": "Eleven eligible files",
+      "base_sha": "base-r05",
+      "head_sha": "head-r05",
+      "settings_overrides": {"max_files_to_review": 10},
+      "base": {},
+      "head_changes": {
+        "src/f0.py": {"status": "added", "content": "v = 0\n", "patch": "@@ -0,0 +1 @@\n+v = 0\n"},
+        "src/f1.py": {"status": "added", "content": "v = 1\n", "patch": "@@ -0,0 +1 @@\n+v = 1\n"},
+        "src/f2.py": {"status": "added", "content": "v = 2\n", "patch": "@@ -0,0 +1 @@\n+v = 2\n"},
+        "src/f3.py": {"status": "added", "content": "v = 3\n", "patch": "@@ -0,0 +1 @@\n+v = 3\n"},
+        "src/f4.py": {"status": "added", "content": "v = 4\n", "patch": "@@ -0,0 +1 @@\n+v = 4\n"},
+        "src/f5.py": {"status": "added", "content": "v = 5\n", "patch": "@@ -0,0 +1 @@\n+v = 5\n"},
+        "src/f6.py": {"status": "added", "content": "v = 6\n", "patch": "@@ -0,0 +1 @@\n+v = 6\n"},
+        "src/f7.py": {"status": "added", "content": "v = 7\n", "patch": "@@ -0,0 +1 @@\n+v = 7\n"},
+        "src/f8.py": {"status": "added", "content": "v = 8\n", "patch": "@@ -0,0 +1 @@\n+v = 8\n"},
+        "src/f9.py": {"status": "added", "content": "v = 9\n", "patch": "@@ -0,0 +1 @@\n+v = 9\n"},
+        "src/f10.py": {"status": "added", "content": "v = 10\n", "patch": "@@ -0,0 +1 @@\n+v = 10\n"}
+      }
+    },
+    {
+      "id": "r06-followup-note",
+      "kind": "graph",
+      "category": "cross_file",
+      "title": "Follow-up unrelated edit after blocker",
+      "base_sha": "base-r06",
+      "head_sha": "head-r06",
+      "base": {"a.py": "def charge(x): return -x\n", "b.py": "ok = 1\n"},
+      "head_changes": {
+        "b.py": {"status": "modified", "content": "ok = 2\n", "patch": "@@ -1 +1 @@\n-ok = 1\n+ok = 2\n"}
+      }
+    },
+    {
+      "id": "r07-low-severity-bug",
+      "kind": "graph",
+      "category": "functional",
+      "title": "Low severity formatting bug",
+      "base_sha": "base-r07",
+      "head_sha": "head-r07",
+      "base": {"fmt.py": "def label(x): return str(x)\n"},
+      "head_changes": {
+        "fmt.py": {"status": "modified", "content": "def label(x): return f' {x}'\n", "patch": "@@ -1 +1 @@\n-def label(x): return str(x)\n+def label(x): return f' {x}'\n"}
+      }
+    },
+    {
+      "id": "r08-graph-failure",
+      "kind": "webhook_error",
+      "category": "operations",
+      "title": "Graph raises unexpectedly",
+      "base_sha": "base-r08",
+      "head_sha": "head-r08",
+      "base": {},
+      "head_changes": {}
+    },
+    {
+      "id": "r09-inline-priority",
+      "kind": "graph",
+      "category": "functional",
+      "title": "One inline slot priority",
+      "base_sha": "base-r09",
+      "head_sha": "head-r09",
+      "settings_overrides": {"max_comments_per_review": 1},
+      "base": {"auth.py": "a = 1\nb = 2\n"},
+      "head_changes": {
+        "auth.py": {"status": "modified", "content": "a = 10\nb = 20\n", "patch": "@@ -1,2 +1,2 @@\n-a = 1\n-b = 2\n+a = 10\n+b = 20\n"}
+      }
+    },
+    {
+      "id": "r10-leading-plus-plus-plus",
+      "kind": "diff",
+      "category": "functional",
+      "title": "Added lines starting with +++",
+      "base_sha": "base-r10",
+      "head_sha": "head-r10",
+      "base": {},
+      "head_changes": {
+        "counter.cpp": {"status": "modified", "content": "", "patch": "@@ -10,0 +10,2 @@\n+++count;\n+save(count);"}
+      }
+    },
+    {
+      "id": "r11-env-example",
+      "kind": "config",
+      "category": "config",
+      "title": "Load .env.example",
+      "base_sha": "",
+      "head_sha": "",
+      "base": {},
+      "head_changes": {}
+    },
+    {
+      "id": "r12-nested-glob",
+      "kind": "diff",
+      "category": "config",
+      "title": "Recursive exclude glob",
+      "base_sha": "base-r12",
+      "head_sha": "head-r12",
+      "settings_overrides": {"exclude_patterns": ["vendor/**"]},
+      "base": {},
+      "head_changes": {
+        "vendor/tools/x.py": {"status": "modified", "content": "x = 1\n", "patch": "@@ -1 +1 @@\n-x = 0\n+x = 1\n"}
+      }
+    },
+    {
+      "id": "r13-nullable-merged-at",
+      "kind": "event",
+      "category": "config",
+      "title": "Issue comment with merged_at null",
+      "base_sha": "",
+      "head_sha": "",
+      "base": {},
+      "head_changes": {}
+    },
+    {
+      "id": "clean-helper",
+      "kind": "graph",
+      "category": "clean",
+      "title": "Clean helper extraction",
+      "base_sha": "base-clean",
+      "head_sha": "head-clean",
+      "base": {"math_util.py": "def double(n):\n    return n * 2\n"},
+      "head_changes": {
+        "math_util.py": {"status": "modified", "content": "def double(n: int) -> int:\n    return n * 2\n", "patch": "@@ -1,2 +1,2 @@\n-def double(n):\n+def double(n: int) -> int:\n     return n * 2\n"}
+      }
+    },
+    {
+      "id": "caller-return-type-bug",
+      "kind": "graph",
+      "category": "cross_file",
+      "title": "Change return type to tuple with incompatible caller",
+      "base_sha": "base-ctb",
+      "head_sha": "head-ctb",
+      "base": {
+        "calc.py": "def total():\n    return 10\n",
+        "invoice.py": "from calc import total\namount = total() + 2\n"
+      },
+      "head_changes": {
+        "calc.py": {"status": "modified", "content": "def total():\n    return (10, 0)\n", "patch": "@@ -1,2 +1,2 @@\n def total():\n-    return 10\n+    return (10, 0)\n"}
+      }
+    },
+    {
+      "id": "caller-return-type-safe",
+      "kind": "graph",
+      "category": "clean",
+      "title": "Change return type to tuple with compatible caller",
+      "base_sha": "base-cts",
+      "head_sha": "head-cts",
+      "base": {
+        "calc.py": "def total():\n    return 10\n",
+        "invoice.py": "from calc import total\namount, tax = total()\n"
+      },
+      "head_changes": {
+        "calc.py": {"status": "modified", "content": "def total():\n    return (10, 0)\n", "patch": "@@ -1,2 +1,2 @@\n def total():\n-    return 10\n+    return (10, 0)\n"}
+      }
+    },
+    {
+      "id": "removed-guard-function",
+      "kind": "graph",
+      "category": "cross_file",
+      "title": "Remove auth guard file",
+      "base_sha": "base-rm",
+      "head_sha": "head-rm",
+      "base": {"guard.py": "def require_admin(user):\n    return user.is_admin\n"},
+      "head_changes": {
+        "guard.py": {"status": "removed", "content": "", "patch": "@@ -1,2 +0,0 @@\n-def require_admin(user):\n-    return user.is_admin\n"}
+      }
+    },
+    {
+      "id": "renamed-symbol-module",
+      "kind": "graph",
+      "category": "cross_file",
+      "title": "Rename billing helper",
+      "base_sha": "base-ren",
+      "head_sha": "head-ren",
+      "base": {"old_bill.py": "def charge(): return 1\n"},
+      "head_changes": {
+        "new_bill.py": {"status": "renamed", "previous_path": "old_bill.py", "content": "def charge(): return 2\n", "patch": "@@ -1 +1 @@\n-def charge(): return 1\n+def charge(): return 2\n"}
+      }
+    }
+  ]
+}

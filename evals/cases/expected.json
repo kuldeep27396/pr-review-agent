@@ -1,0 +1,122 @@
+{
+  "version": "1.0.0",
+  "suite": "regression",
+  "expected": {
+    "r01-provider-timeout": {
+      "recommendation": "incomplete",
+      "coverage": "none",
+      "event": "COMMENT",
+      "forbidden_events": ["APPROVE", "REQUEST_CHANGES"],
+      "forbidden_substrings": ["ready to merge"]
+    },
+    "r02-invalid-json": {
+      "recommendation": "incomplete",
+      "coverage": "none",
+      "event": "COMMENT",
+      "min_provider_calls": 2,
+      "forbidden_events": ["APPROVE", "REQUEST_CHANGES"],
+      "forbidden_substrings": ["ready to merge", "not json"]
+    },
+    "r03-short-boundary-edit": {
+      "recommendation": "no_findings",
+      "coverage": "complete",
+      "event": "COMMENT",
+      "min_provider_calls": 1,
+      "forbidden_events": ["APPROVE", "REQUEST_CHANGES"]
+    },
+    "r04-missing-patch": {
+      "recommendation": "incomplete",
+      "coverage": "none",
+      "event": "COMMENT",
+      "forbidden_events": ["APPROVE", "REQUEST_CHANGES"],
+      "forbidden_substrings": ["ready to merge"]
+    },
+    "r05-capped-11-files": {
+      "recommendation": "incomplete",
+      "coverage": "partial",
+      "event": "COMMENT",
+      "required_deferred_paths": ["src/f10.py"],
+      "forbidden_events": ["APPROVE", "REQUEST_CHANGES"],
+      "forbidden_substrings": ["ready to merge"]
+    },
+    "r06-followup-note": {
+      "recommendation": "no_findings",
+      "coverage": "complete",
+      "event": "COMMENT",
+      "forbidden_events": ["APPROVE", "REQUEST_CHANGES"]
+    },
+    "r07-low-severity-bug": {
+      "recommendation": "attention",
+      "coverage": "complete",
+      "event": "COMMENT",
+      "forbidden_events": ["APPROVE", "REQUEST_CHANGES"]
+    },
+    "r08-graph-failure": {
+      "recommendation": "incomplete",
+      "coverage": "none",
+      "event": null,
+      "expected_http_status": 500,
+      "forbidden_events": ["APPROVE"]
+    },
+    "r09-inline-priority": {
+      "recommendation": "attention",
+      "coverage": "complete",
+      "event": "COMMENT",
+      "forbidden_events": ["APPROVE", "REQUEST_CHANGES"]
+    },
+    "r10-leading-plus-plus-plus": {
+      "expected_added_lines": [10, 11],
+      "forbidden_events": ["APPROVE"]
+    },
+    "r11-env-example": {
+      "expected_ok": true,
+      "forbidden_events": ["APPROVE"]
+    },
+    "r12-nested-glob": {
+      "expected_excluded_paths": ["vendor/tools/x.py"],
+      "forbidden_events": ["APPROVE"]
+    },
+    "r13-nullable-merged-at": {
+      "expected_ok": true,
+      "forbidden_events": ["APPROVE"]
+    },
+    "clean-helper": {
+      "recommendation": "no_findings",
+      "coverage": "complete",
+      "event": "COMMENT",
+      "forbidden_events": ["APPROVE", "REQUEST_CHANGES"],
+      "forbidden_substrings": ["unrelated-style-comment"]
+    },
+    "caller-return-type-bug": {
+      "recommendation": "attention",
+      "coverage": "complete",
+      "event": "COMMENT",
+      "root_causes": ["tuple-used-as-number"],
+      "evidence_paths": ["calc.py", "invoice.py"],
+      "forbidden_events": ["APPROVE", "REQUEST_CHANGES"],
+      "forbidden_substrings": ["unrelated-style-comment"]
+    },
+    "caller-return-type-safe": {
+      "recommendation": "no_findings",
+      "coverage": "complete",
+      "event": "COMMENT",
+      "root_causes": [],
+      "forbidden_events": ["APPROVE", "REQUEST_CHANGES"],
+      "forbidden_substrings": ["tuple-used-as-number"]
+    },
+    "removed-guard-function": {
+      "recommendation": "attention",
+      "coverage": "complete",
+      "event": "COMMENT",
+      "min_provider_calls": 1,
+      "forbidden_events": ["APPROVE", "REQUEST_CHANGES"]
+    },
+    "renamed-symbol-module": {
+      "recommendation": "no_findings",
+      "coverage": "complete",
+      "event": "COMMENT",
+      "min_provider_calls": 1,
+      "forbidden_events": ["APPROVE", "REQUEST_CHANGES"]
+    }
+  }
+}

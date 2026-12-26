@@ -244,4 +244,5 @@ def build_specialist_graph(runner: Callable[[ReviewTask], Awaitable[TaskResult]]
     builder.add_conditional_edges(START, dispatch, ["run_specialist"])
     builder.add_edge("run_specialist", "finalize")
     builder.add_edge("finalize", END)
-    return builder.compile()
+    # Ephemeral fan-out subgraph: never persist ReviewTask source excerpts/patches into parent checkpoints.
+    return builder.compile(checkpointer=False)

@@ -251,10 +251,11 @@ class PostgresJobStoreIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     """
                 )
                 self.assertEqual((await cur.fetchone())[0], 1)
-                # Invalid foreign key must fail at commit (deferred constraint).
+            # Invalid foreign key must fail at outer COMMIT (deferred constraint), not savepoint release.
+            async with self.store._pool.connection() as bad_conn:
                 with self.assertRaises(Exception):
-                    async with conn.transaction():
-                        await conn.execute(
+                    async with bad_conn.transaction():
+                        await bad_conn.execute(
                             """
                             INSERT INTO deliveries (installation_id, delivery_id, event_type, action, run_id)
                             VALUES (999999, %s, 'pull_request', 'opened', %s)

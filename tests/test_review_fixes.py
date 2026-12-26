@@ -1167,6 +1167,122 @@ class PR32ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await ctx.close()
 
+    def test_h1_prior_check_requires_exact_quote_in_short_range(self):
+        from pr_review_agent.agents.verifier import PriorFindingCheckVerdict, validate_prior_finding_check
+
+        content = "\n".join(f"line {i}" for i in range(1, 501))
+        # Exact quote on line 450 works (beyond the old 400-line prompt cut).
+        ok = PriorFindingCheckVerdict(status="fixed", reason="r", start_line=450, end_line=450, quote="line 450")
+        self.assertTrue(validate_prior_finding_check(ok, content))
+        # Substring of a line is not accepted.
+        sub = PriorFindingCheckVerdict(status="fixed", reason="r", start_line=1, end_line=1, quote="line")
+        self.assertFalse(validate_prior_finding_check(sub, content))
+        # Wide ranges are rejected even with an exact span quote.
+        wide = PriorFindingCheckVerdict(
+            status="fixed", reason="r", start_line=1, end_line=100,
+            quote="\n".join(f"line {i}" for i in range(1, 101)),
+        )
+        self.assertFalse(validate_prior_finding_check(wide, content))
+
+    async def test_h2_failed_inline_rerun_keeps_published_review_intent(self):
+        from pr_review_agent.models import GitHubIssueComment
+
+        ctx = AppContext(_settings())  # no job_store -> inline execution
+        try:
+            _configure_fake_gh(ctx.github_client, ctx.settings)
+            saved_issues: list[GitHubIssueComment] = []
+            list_calls = 0
+
+            async def fake_list_issue(owner, repo, issue_number, token):
+                nonlocal list_calls
+                list_calls += 1
+                if list_calls == 2:  # lookup right after the lost POST ack
+                    raise TimeoutError("issue lookup down")
+                return list(saved_issues)
+
+            async def fake_post_issue(owner, repo, issue_number, body, token):
+                saved_issues.append(
+                    GitHubIssueComment(id=9001, body=body, user=GitHubAccount(login="pr-agent[bot]", type="Bot"))
+                )
+                raise TimeoutError("lost issue comment ack")
+
+            ctx.github_client.list_issue_comments = AsyncMock(side_effect=fake_list_issue)
+            ctx.github_client.post_issue_comment = AsyncMock(side_effect=fake_post_issue)
+            ctx.llm_client.chat = AsyncMock(
+                side_effect=[
+                    json.dumps({"assessment": "APPROVE", "summary": "Safe.", "issues": []}), "- clean", "Same answer",
+                    json.dumps({"assessment": "APPROVE", "summary": "Safe.", "issues": []}), "- clean", "Same answer",
+                ]
+            )
+            payload = {
+                "action": "created",
+                "comment": {
+                    "id": 55, "body": "/staff-review check auth", "author_association": "OWNER",
+                    "updated_at": "2026-12-26T12:00:00Z", "user": {"login": "owner", "type": "User"},
+                },
+                "issue": {"number": 7, "pull_request": {"url": "https://x", "merged_at": None}},
+                "repository": {"name": "repo", "owner": {"login": "owner"}},
+                "installation": {"id": 1},
+            }
+            handler = WebhookHandler(ctx)
+            r1 = await handler.handle_webhook(_req("issue_comment", payload, "d-h2"))
+            self.assertEqual(r1.status_code, 500)
+            # Simulate the review list briefly lagging: the kept published intent is
+            # the only proof the review already went out.
+            ctx.github_client.list_reviews = AsyncMock(return_value=[])
+            r2 = await handler.handle_webhook(_req("issue_comment", payload, "d-h2"))
+            self.assertEqual(r2.status_code, 200)
+            ctx.github_client.post_review.assert_awaited_once()
+            ctx.github_client.post_issue_comment.assert_awaited_once()
+        finally:
+            await ctx.close()
+
+    def test_h3_ghost_user_comments_parse_and_are_skipped(self):
+        from pr_review_agent.models import GitHubIssueComment, GitHubReviewComment
+        from pr_review_agent.publication import find_matching_remote_issue_comment, find_matching_remote_reply
+
+        issue = GitHubIssueComment.model_validate({"id": 1, "body": "x", "user": None})
+        self.assertIsNone(issue.user)
+        review_c = GitHubReviewComment.model_validate({"id": 2, "body": "y", "user": None})
+        self.assertIsNone(review_c.user)
+        ghost = GitHubIssueComment(id=3, body="<!-- pr-review-agent:op=op-1 -->hi", user=None)
+        self.assertEqual(find_matching_remote_issue_comment([ghost], operation_id="op-1"), ("none", None))
+        ghost_reply = GitHubReviewComment(id=4, body="<!-- pr-review-agent:op=op-1 -->hi", in_reply_to_id=42, user=None)
+        self.assertEqual(find_matching_remote_reply([ghost_reply], operation_id="op-1", in_reply_to=42), ("none", None))
+
+    async def test_h4_other_bot_marker_ignored_when_expected_login_set(self):
+        from pr_review_agent.models import GitHubIssueComment
+
+        ctx = AppContext(_settings(github_bot_login="staffreview[bot]"))
+        try:
+            self.assertEqual(ctx.publisher.expected_bot_login, "staffreview[bot]")
+            _configure_fake_gh(ctx.github_client, ctx.settings)
+            op_id = make_operation_id("run-x", "reply", "issue-comment:55")
+            ctx.github_client.list_issue_comments = AsyncMock(return_value=[
+                GitHubIssueComment(
+                    id=777, body=f"{operation_marker(op_id)}\nspoof",
+                    user=GitHubAccount(login="other-app[bot]", type="Bot"),
+                )
+            ])
+            ctx.github_client.post_issue_comment = AsyncMock(return_value=778)
+            snap = Snapshot(
+                scope=Scope(installation_id=1, repository_id="owner/repo", pr_number=7),
+                base_sha="base-1", merge_base_sha="base-1", head_sha="head-1",
+            )
+            receipt = await ctx.publisher.publish(
+                "run-x",
+                Decision(coverage="complete", recommendation="no_findings", github_event="COMMENT"),
+                review=ReviewOutput(event="COMMENT", body="", comments=[], analyses=[]),
+                owner="owner", repo="repo", snapshot=snap, installation_token="tok",
+                publication_mode="advisory", kind="reply", target_key="issue-comment:55",
+                reply_body="answer", in_reply_to=None,
+            )
+            self.assertEqual(receipt.state, "published")
+            self.assertEqual(receipt.remote_id, "778")  # our own new comment, not the spoof
+            ctx.github_client.post_issue_comment.assert_awaited_once()
+        finally:
+            await ctx.close()
+
 
 if __name__ == "__main__":
     unittest.main()

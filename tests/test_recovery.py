@@ -411,6 +411,90 @@ class RecoveryAndReconciliationTests(unittest.IsolatedAsyncioTestCase):
         # Check unused asyncio import harmlessly referenced if needed.
         self.assertIsNotNone(asyncio)
 
+    async def test_h5_verification_rows_keyed_by_candidate_fingerprint_not_position(self):
+        from pydantic_ai.messages import ModelResponse, ToolCallPart
+        from pydantic_ai.models.function import FunctionModel
+
+        from pr_review_agent.findings import make_fingerprint
+        from pr_review_agent.harness import FindingCandidateV2
+        from pr_review_agent.verification import VerifiedFinding
+
+        settings = _settings(review_engine="pydantic_ai", publication_mode="approval")
+        task_store = InMemoryTaskResultStore()
+        verifier_calls = 0
+
+        def fn(messages, info):
+            nonlocal verifier_calls
+            prompt = str(messages)
+            tool_name = info.output_tools[0].name if getattr(info, "output_tools", None) else "final_result"
+            if "Claim:" in prompt and "Evidence:" in prompt:
+                verifier_calls += 1
+                return ModelResponse(parts=[ToolCallPart(tool_name=tool_name, args={
+                    "status": "contradicted", "reason": "not a bug", "evidence_refs": [],
+                })])
+            cands = [] if "test gap" in prompt.lower() else [{
+                "category": "bug", "severity": "high", "affected_symbol": "x",
+                "primary_location": "a.py:1", "attribution": "introduced",
+                "trigger": "import", "expected": "safe", "actual": "div by zero", "impact": "crash",
+                "suggested_fix": "use 2", "regression_test": "test import",
+                "evidence_refs": [{"repository_id": "owner/repo", "commit_sha": "head-A", "path": "a.py", "start_line": 1, "end_line": 1, "quote": "x = 1 / 0"}],
+            }]
+            return ModelResponse(parts=[ToolCallPart(tool_name=tool_name, args={
+                "summary": "Checked.", "candidates": cands, "limitations": [], "refused": False,
+            })])
+
+        def make_gh():
+            gh = AsyncMock()
+            gh.get_installation_token.return_value = "tok"
+            gh.get_pull_request.return_value = PullRequestContext(
+                number=7, title="PR", body="", html_url="https://x",
+                base_sha="base-1", merge_base_sha="base-1", head_sha="head-A", head_ref="feat", state="open",
+            )
+            gh.get_repo_config_text.return_value = None
+            change = GitHubChangedFile(filename="a.py", status="modified", additions=1, deletions=1, changes=2, patch="@@ -1 +1 @@\n-x = 1\n+x = 1 / 0\n")
+            gh.get_review_manifest.return_value = (
+                build_manifest(_snapshot(), [change], settings),
+                [ChangedFile(path="a.py", status="modified", additions=1, deletions=1, patch=change.patch, content="x = 1 / 0\n", base_content="x = 1\n")],
+            )
+            gh.list_reviews.return_value = []
+            gh.post_review.return_value = 89
+            return gh
+
+        # Run once so specialist rows (with the run identity) exist.
+        g1 = build_pr_review_graph(settings, make_gh(), AsyncMock(), logging.getLogger("h5a"), task_store=task_store, pydantic_ai_model=FunctionModel(fn))
+        await g1.ainvoke(initial_state_from_payload(_payload(), "h5-run", run_id="h5-run"))
+        rows = await task_store.get_all("h5-run")
+        spec_id = next(k for k in rows if k.startswith("functional:"))
+        identity = rows[spec_id].result_summary["identity"]
+        cand = FindingCandidateV2.model_validate(rows[spec_id].result_summary["result"]["candidates"][0])
+        fp = make_fingerprint(cand.category, cand.affected_symbol, cand.actual or cand.impact or cand.primary_location, [r.path for r in cand.evidence_refs])
+        restored_vf = VerifiedFinding(
+            candidate=cand, status="contradicted", reason="restored verdict", evidence_refs=[],
+            evidence_valid=True, path="a.py", line=1, fingerprint=fp,
+        )
+
+        # Old position key must be ignored: verifier runs again. Remove the
+        # fingerprint row run 1 saved itself so only the index row is present.
+        task_store._rows.pop(("h5-run", f"verify:{spec_id}:{fp}"), None)
+        await task_store.put(StoredTaskResult(
+            run_id="h5-run", task_id=f"verify:{spec_id}:0", status="completed",
+            result_summary={"identity": identity, "verified": restored_vf.model_dump(mode="json")},
+        ))
+        before = verifier_calls
+        g2 = build_pr_review_graph(settings, make_gh(), AsyncMock(), logging.getLogger("h5b"), task_store=task_store, pydantic_ai_model=FunctionModel(fn))
+        await g2.ainvoke(initial_state_from_payload(_payload(), "h5-run", run_id="h5-run"))
+        self.assertGreater(verifier_calls, before)
+
+        # Fingerprint key restores without a new verifier call.
+        await task_store.put(StoredTaskResult(
+            run_id="h5-run", task_id=f"verify:{spec_id}:{fp}", status="completed",
+            result_summary={"identity": identity, "verified": restored_vf.model_dump(mode="json")},
+        ))
+        before = verifier_calls
+        g3 = build_pr_review_graph(settings, make_gh(), AsyncMock(), logging.getLogger("h5c"), task_store=task_store, pydantic_ai_model=FunctionModel(fn))
+        await g3.ainvoke(initial_state_from_payload(_payload(), "h5-run", run_id="h5-run"))
+        self.assertEqual(verifier_calls, before)
+
 
 if __name__ == "__main__":
     unittest.main()

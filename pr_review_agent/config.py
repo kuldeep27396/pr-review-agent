@@ -60,6 +60,7 @@ class Settings(BaseSettings):
     github_app_id: str | None = Field(default=None, validation_alias="GITHUB_APP_ID")
     github_private_key: str | None = Field(default=None, validation_alias="GITHUB_PRIVATE_KEY")
     github_webhook_secret: str | None = Field(default=None, validation_alias="GITHUB_WEBHOOK_SECRET")
+    github_bot_login: str = Field(default="", validation_alias="GITHUB_BOT_LOGIN")
     groq_api_key: str | None = Field(default=None, validation_alias="GROQ_API_KEY")
     openai_api_key: str | None = Field(default=None, validation_alias="OPENAI_API_KEY")
     llm_provider: Literal["groq", "openai"] = Field(default="groq", validation_alias="LLM_PROVIDER")

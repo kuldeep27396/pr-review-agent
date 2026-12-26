@@ -248,7 +248,7 @@ class GitHubReviewComment(AppBaseModel):
     in_reply_to_id: int | None = None
     author_association: str | None = None
     updated_at: str | None = None
-    user: GitHubAccount
+    user: GitHubAccount | None = None
 
     @field_validator("body", "path", "diff_hunk", mode="before")
     @classmethod
@@ -278,7 +278,7 @@ class GitHubIssueComment(AppBaseModel):
     body: str = ""
     author_association: str | None = None
     updated_at: str | None = None
-    user: GitHubAccount
+    user: GitHubAccount | None = None
 
     @field_validator("body", mode="before")
     @classmethod

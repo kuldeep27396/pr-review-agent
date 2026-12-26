@@ -78,6 +78,7 @@ class AppContext:
             self.github_client,
             self.publication_store,
             self.logger,
+            expected_bot_login=self.settings.github_bot_login or None,
             job_store=self.job_store if self.durable_queue_enabled else None,
         )
         self.graph_runtime = GraphRuntime()
@@ -200,7 +201,7 @@ class AppContext:
         installation_id = payload.installation.id
 
         try:
-            if payload.comment.user.type == "Bot":
+            if payload.comment.user is not None and payload.comment.user.type == "Bot":
                 return RunResult(status="succeeded")
 
             installation_token = await self.github_client.get_installation_token(installation_id)
@@ -353,7 +354,7 @@ class AppContext:
                 path=path,
                 diff_hunk=payload.comment.diff_hunk,
                 line=payload.comment.line,
-                user_login=payload.comment.user.login,
+                user_login=payload.comment.user.login if payload.comment.user else "",
                 in_reply_to_id=payload.comment.in_reply_to_id,
             ),
             pr_context,

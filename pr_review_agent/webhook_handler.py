@@ -23,6 +23,7 @@ from pr_review_agent.models import (
 )
 from pr_review_agent.policy import Decision
 from pr_review_agent.pr_review_graph import PRReviewGraphState, initial_state_from_payload
+from pr_review_agent.publication import InMemoryPublicationStore, InMemoryTaskResultStore
 
 
 def _comment_revision_key(comment_id: int, action: str, updated_at: str | None, body: str) -> str:
@@ -47,7 +48,7 @@ def route_event(event: ValidatedEvent, settings: Settings, *, check_bot_alias: b
     if isinstance(event, ReviewCommentWebhookPayload):
         if event.action not in {"created", "edited"}:
             return RoutedAction(action="skip", reason=f"unsupported action: {event.action}")
-        if event.comment.user.type == "Bot":
+        if event.comment.user is not None and event.comment.user.type == "Bot":
             return RoutedAction(action="skip", reason="bot comment")
         if check_bot_alias:
             if not settings.enable_conversation:
@@ -59,7 +60,7 @@ def route_event(event: ValidatedEvent, settings: Settings, *, check_bot_alias: b
     if isinstance(event, IssueCommentWebhookPayload):
         if event.action not in {"created", "edited"}:
             return RoutedAction(action="skip", reason=f"unsupported action: {event.action}")
-        if event.comment.user.type == "Bot":
+        if event.comment.user is not None and event.comment.user.type == "Bot":
             return RoutedAction(action="skip", reason="bot comment")
         if event.issue.pull_request is None:
             return RoutedAction(action="skip", reason="issue comment is not on a pull request")
@@ -259,13 +260,19 @@ class WebhookHandler:
 
         if not ok:
             if isinstance(self.context.job_store, InMemoryJobStore):
+                # Keep this run's publication intents: a redelivery reuses its run ID
+                # and must reconcile (not re-post) a write whose response was lost.
+                # Only permanently pruned runs lose their settled intents.
                 evicted = await self.context.job_store.release_failed_inline(
                     accepted_event.installation_id,
                     accepted_event.delivery_id,
                     receipt.run_id,
                 )
-                evicted.update(await self.context.job_store.drain_evicted_run_ids())
-                await self.context.evict_inline_runs(evicted, include_pending=True)
+                drained = await self.context.job_store.drain_evicted_run_ids()
+                if isinstance(self.context.task_store, InMemoryTaskResultStore):
+                    await self.context.task_store.evict_runs(evicted | drained)
+                if drained and isinstance(self.context.publication_store, InMemoryPublicationStore):
+                    await self.context.publication_store.evict_runs(drained)
             return JSONResponse({"status": "error", "reason": "processing failed"}, status_code=500)
         if isinstance(self.context.job_store, InMemoryJobStore):
             await self.context.job_store.mark_inline_succeeded(receipt.run_id)
@@ -322,7 +329,7 @@ class WebhookHandler:
         installation_id = payload.installation.id
 
         try:
-            if payload.comment.user.type == "Bot":
+            if payload.comment.user is not None and payload.comment.user.type == "Bot":
                 return True
 
             installation_token = await self.context.github_client.get_installation_token(installation_id)
@@ -368,7 +375,7 @@ class WebhookHandler:
                     path=path,
                     diff_hunk=payload.comment.diff_hunk,
                     line=payload.comment.line,
-                    user_login=payload.comment.user.login,
+                    user_login=payload.comment.user.login if payload.comment.user else "",
                     in_reply_to_id=payload.comment.in_reply_to_id,
                 ),
                 pr_context,

@@ -36,13 +36,17 @@ def validate_prior_finding_check(verdict: PriorFindingCheckVerdict, file_content
     if not file_content:
         return False
     lines = file_content.splitlines()
-    if verdict.end_line < verdict.start_line or verdict.end_line > len(lines):
+    if (
+        verdict.end_line < verdict.start_line
+        or verdict.end_line > len(lines)
+        or verdict.end_line - verdict.start_line + 1 > 20
+    ):
         return False
     quote = (verdict.quote or "").strip()
     if not quote:
         return False
     span = "\n".join(lines[verdict.start_line - 1 : verdict.end_line])
-    return quote in span
+    return quote == span.strip()
 
 
 PRIOR_FINDING_CHECK_INSTRUCTIONS = """
@@ -61,7 +65,7 @@ async def verify_prior_finding(
 ) -> PriorFindingCheckVerdict:
     if not file_content:
         return PriorFindingCheckVerdict(status="unknown", reason="missing current file content")
-    numbered = "\n".join(f"{idx}: {line}" for idx, line in enumerate(file_content.splitlines()[:400], start=1))
+    numbered = "\n".join(f"{idx}: {line}" for idx, line in enumerate(file_content.splitlines(), start=1))
     prompt = (
         f"Prior review finding:\n"
         f"- Path: {finding.primary_path}\n"

@@ -12,8 +12,11 @@ from pr_review_agent.findings import (
     FindingStore,
     InMemoryFindingStore,
     TaskOutcome,
+    make_fingerprint,
     reconcile,
 )
+
+_MAX_PRIOR_CHECKS_PER_RUN = 5
 from pr_review_agent.github import GitHubClient
 from pr_review_agent.llm import LLMClient
 from pr_review_agent.models import (
@@ -565,8 +568,14 @@ def build_pr_review_graph(
         for tr in task_results:
             if tr.status != "completed":
                 continue
-            for idx, cand in enumerate(tr.candidates):
-                verify_key = f"verify:{tr.task_id}:{idx}"
+            for cand in tr.candidates:
+                cand_fp = make_fingerprint(
+                    cand.category,
+                    cand.affected_symbol,
+                    cand.actual or cand.impact or cand.primary_location,
+                    [r.path for r in cand.evidence_refs],
+                )
+                verify_key = f"verify:{tr.task_id}:{cand_fp}"
                 prior_v = prior_results.get(verify_key)
                 restored_vf: VerifiedFinding | None = None
                 if (
@@ -984,13 +993,16 @@ def build_pr_review_graph(
                 pai_deps = ReviewDeps(
                     scope=scope,
                     snapshot=snapshot,
-                    budget=SharedRunBudget(max_model_attempts=4, max_tool_attempts=4, reserved_for_verification=4),
+                    budget=SharedRunBudget(max_model_attempts=2 * _MAX_PRIOR_CHECKS_PER_RUN, max_tool_attempts=2 * _MAX_PRIOR_CHECKS_PER_RUN, reserved_for_verification=4),
                     allowed_providers=(effective_settings.llm_provider,) + tuple(effective_settings.allowed_fallback_providers),
                     pinned_sources=pinned_sources,
                 )
                 pai_model = _resolve_pydantic_ai_model(effective_settings)
 
+            prior_checks_done = 0
             for fid in dict.fromkeys(reconciliation.verification_requests):
+                if prior_checks_done >= _MAX_PRIOR_CHECKS_PER_RUN:
+                    break
                 pf = prior_by_id.get(fid)
                 if pf is None or pf.status in {"resolved", "dismissed"}:
                     continue
@@ -999,11 +1011,12 @@ def build_pr_review_graph(
                 file_content = content_by_path.get(curr_path, "")
                 if outcome is None or not file_content:
                     continue
+                prior_checks_done += 1
                 if effective_settings.review_engine == "pydantic_ai" and pai_deps is not None:
                     verdict = await verify_prior_finding(pf, file_content, deps=pai_deps, model=pai_model)
                 else:
                     numbered = "\n".join(
-                        f"{idx}: {line}" for idx, line in enumerate(file_content.splitlines()[:400], start=1)
+                        f"{idx}: {line}" for idx, line in enumerate(file_content.splitlines(), start=1)
                     )
                     messages = [
                         {

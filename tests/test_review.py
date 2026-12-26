@@ -154,7 +154,7 @@ ignore_keywords = ["@agent ignore"]
         self.assertEqual(extract_added_lines(patch), {11, 13, 14})
 
     def test_simple_change_skip_logic(self) -> None:
-        file = ChangedFile(
+        code_change = ChangedFile(
             path="src/example.py",
             status="modified",
             additions=1,
@@ -165,9 +165,21 @@ ignore_keywords = ["@agent ignore"]
 """,
             content="new",
         )
+        comment_only = ChangedFile(
+            path="src/example.py",
+            status="modified",
+            additions=1,
+            deletions=1,
+            patch="""@@ -1 +1 @@
+- # old note
++ # new note
+""",
+            content="# new note",
+        )
         service = ReviewService.__new__(ReviewService)
         service.settings = DummySettings()
-        self.assertTrue(service._should_skip_simple_change(file))
+        self.assertFalse(service._should_skip_simple_change(code_change))
+        self.assertTrue(service._should_skip_simple_change(comment_only))
 
     def test_structured_summary_includes_merge_recommendation_and_file_table(self) -> None:
         service = ReviewService.__new__(ReviewService)

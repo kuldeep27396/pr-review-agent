@@ -210,12 +210,14 @@ class Settings(BaseSettings):
             raise ValueError(f"Missing required environment variables: {', '.join(missing)}")
 
     def should_review_path(self, path: str) -> bool:
+        from pr_review_agent.diff import matches_glob
+
         suffix = Path(path).suffix.lower()
         if suffix not in self.reviewable_extensions:
             return False
-        if self.include_patterns and not any(Path(path).match(pattern) for pattern in self.include_patterns):
+        if self.include_patterns and not any(matches_glob(path, pattern) for pattern in self.include_patterns):
             return False
-        if any(Path(path).match(pattern) for pattern in self.exclude_patterns):
+        if any(matches_glob(path, pattern) for pattern in self.exclude_patterns):
             return False
         return True
 

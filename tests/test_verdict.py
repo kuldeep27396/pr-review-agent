@@ -4,11 +4,15 @@ import unittest
 from unittest.mock import AsyncMock
 
 from pr_review_agent.config import Settings
+from pr_review_agent.diff import build_manifest
 from pr_review_agent.github import GitHubClient
 from pr_review_agent.models import (
     ChangedFile,
+    GitHubChangedFile,
     PullRequestContext,
     PullRequestWebhookPayload,
+    Scope,
+    Snapshot,
 )
 from pr_review_agent.pr_review_graph import PRReviewGraphState, build_pr_review_graph
 from pr_review_agent.review import ReviewService
@@ -249,7 +253,13 @@ class VerdictTests(unittest.IsolatedAsyncioTestCase):
         gh.get_installation_token.return_value = "tok"
         gh.get_pull_request.return_value = _pr()
         gh.get_repo_config_text.return_value = None
-        gh.get_reviewable_files.return_value = [_file()]
+        snap = Snapshot(scope=Scope(installation_id=99, repository_id="owner/repo", pr_number=7), base_sha="b", merge_base_sha="b", head_sha="abc")
+        manifest = build_manifest(
+            snap,
+            [GitHubChangedFile(filename="price.py", status="added", additions=1, deletions=0, changes=1, patch="@@ -0,0 +1 @@\n+price = 100")],
+            settings,
+        )
+        gh.get_review_manifest.return_value = (manifest, [_file()])
         gh.post_review = AsyncMock()
 
         model = AsyncMock()
@@ -275,7 +285,13 @@ class VerdictTests(unittest.IsolatedAsyncioTestCase):
             gh.get_installation_token.return_value = "tok"
             gh.get_pull_request.return_value = _pr()
             gh.get_repo_config_text.return_value = '[review]\npublication_mode = "advisory"\n'
-            gh.get_reviewable_files.return_value = [_file()]
+            snap = Snapshot(scope=Scope(installation_id=99, repository_id="owner/repo", pr_number=7), base_sha="b", merge_base_sha="b", head_sha="abc")
+            manifest = build_manifest(
+                snap,
+                [GitHubChangedFile(filename="price.py", status="added", additions=1, deletions=0, changes=1, patch="@@ -0,0 +1 @@\n+price = 100")],
+                settings,
+            )
+            gh.get_review_manifest.return_value = (manifest, [_file()])
             gh.post_review = AsyncMock()
 
             model = AsyncMock()

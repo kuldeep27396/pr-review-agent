@@ -6,6 +6,7 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import Field
 
 from pr_review_agent.config import Settings, parse_repo_config
+from pr_review_agent.diff import ReviewManifest
 from pr_review_agent.github import GitHubClient
 from pr_review_agent.llm import LLMClient
 from pr_review_agent.models import (
@@ -29,6 +30,7 @@ class PRReviewGraphState(AppBaseModel):
     pr_context: PullRequestContext | None = None
     effective_settings: Settings | None = None
     include_paths: set[str] | None = None
+    manifest: ReviewManifest | None = None
     files: list[ChangedFile] = Field(default_factory=list)
     review: ReviewOutput | None = None
     skip_processing: bool = False
@@ -48,7 +50,15 @@ def route_after_incremental_scope(state: PRReviewGraphState) -> Literal["fetch_r
 
 
 def route_after_file_fetch(state: PRReviewGraphState) -> Literal["generate_review", END]:
-    if state.skip_processing or not state.files:
+    if state.skip_processing:
+        return END
+    has_gaps = state.manifest is not None and (
+        bool(state.manifest.deferred_paths())
+        or bool(state.manifest.missing_patch_paths())
+        or not state.manifest.snapshot_consistent
+        or state.manifest.api_truncated
+    )
+    if not state.files and not has_gaps:
         return END
     return "generate_review"
 
@@ -161,22 +171,34 @@ def build_pr_review_graph(
             return {"include_paths": None}
 
     async def fetch_reviewable_files(state: PRReviewGraphState) -> dict[str, Any]:
-        files = await github_client.get_reviewable_files(
+        manifest, files = await github_client.get_review_manifest(
             state.owner,
             state.repo,
             state.pr_context,
             state.installation_token,
             review_settings=state.effective_settings,
             include_paths=state.include_paths,
+            installation_id=state.installation_id,
+            repository_id=f"{state.owner}/{state.repo}",
         )
-        if not files:
+        has_gaps = (
+            bool(manifest.deferred_paths())
+            or bool(manifest.missing_patch_paths())
+            or not manifest.snapshot_consistent
+            or manifest.api_truncated
+        )
+        if not files and not has_gaps:
             logger.info("No reviewable files found for %s/%s#%s", state.owner, state.repo, state.pr_number)
-            return {"files": [], "skip_processing": True, "skip_reason": "no reviewable files"}
-        return {"files": files}
+            return {"files": [], "manifest": manifest, "skip_processing": True, "skip_reason": "no reviewable files"}
+        return {"files": files, "manifest": manifest}
 
     async def generate_review(state: PRReviewGraphState) -> dict[str, Any]:
         review_service = ReviewService(state.effective_settings, llm_client, logger)
-        review = await review_service.review_pull_request(state.files, state.pr_context)
+        review = await review_service.review_pull_request(
+            state.files,
+            state.pr_context,
+            manifest=state.manifest,
+        )
         if review is None:
             logger.info("No review generated for %s/%s#%s", state.owner, state.repo, state.pr_number)
             return {"skip_processing": True, "skip_reason": "no review generated"}

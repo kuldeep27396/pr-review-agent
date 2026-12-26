@@ -8,6 +8,14 @@ from typing import TYPE_CHECKING, Any
 from pydantic import ValidationError
 
 from pr_review_agent.config import Settings
+from pr_review_agent.diff import (
+    DiffChunk,
+    ManifestFile,
+    ReviewManifest,
+    extract_added_lines as _diff_extract_added_lines,
+    parse_hunks,
+    split_file_chunks,
+)
 from pr_review_agent.models import (
     ChangedFile,
     FileReview,
@@ -53,21 +61,42 @@ class ReviewService:
         self,
         files: list[ChangedFile],
         pull_request: PullRequestContext,
+        *,
+        manifest: ReviewManifest | None = None,
     ) -> ReviewOutput | None:
+        deferred_paths = manifest.deferred_paths() if manifest else []
+        missing_patch_paths = manifest.missing_patch_paths() if manifest else []
+
         if not files:
+            coverage_override = manifest.coverage_status() if manifest else None
+            missing_source_count = len(missing_patch_paths)
+            if manifest and (not manifest.snapshot_consistent or manifest.api_truncated):
+                missing_source_count += 1
             facts = ReviewFacts(
                 eligible_count=0,
                 completed_count=0,
+                missing_source_count=missing_source_count,
+                coverage_override=coverage_override,
                 publication_mode=self.settings.publication_mode,
                 post_review_summary=self.settings.post_review_summary,
             )
             decision = decide(facts)
+            gap_lines = ["- No eligible files were submitted for review."]
+            if deferred_paths:
+                gap_lines.append(f"- Deferred files not reviewed: {', '.join(f'`{p}`' for p in deferred_paths[:10])}.")
+            if missing_patch_paths:
+                gap_lines.append(f"- Files missing diff patches: {', '.join(f'`{p}`' for p in missing_patch_paths[:10])}.")
+            if manifest and not manifest.snapshot_consistent:
+                gap_lines.append("- PR snapshot changed during file retrieval; mixed revisions were discarded.")
+            if manifest and manifest.api_truncated:
+                gap_lines.append("- File list from GitHub appears truncated.")
             body = self._compose_structured_summary(
                 decision=decision,
-                executive_summary="- No eligible files were submitted for review.",
+                executive_summary="\n".join(gap_lines),
                 analyses=[],
                 overflow_issues=[],
                 comments=[],
+                manifest=manifest,
             )
             return ReviewOutput(
                 event=decision.github_event,
@@ -77,6 +106,8 @@ class ReviewService:
                 coverage=decision.coverage,
                 recommendation=decision.recommendation,
                 reasons=decision.reasons,
+                deferred_paths=deferred_paths,
+                missing_patch_paths=missing_patch_paths,
             )
 
         semaphore = asyncio.Semaphore(self.settings.request_parallelism)
@@ -109,17 +140,41 @@ class ReviewService:
                     )
 
         analyses = list(await asyncio.gather(*(review_file(file) for file in files)))
+        if manifest is not None:
+            for analysis in analyses:
+                if analysis.errored:
+                    manifest.mark_file_hunks(analysis.path, "failed")
+                elif analysis.skipped:
+                    manifest.mark_file_hunks(analysis.path, "excluded")
+                else:
+                    manifest.mark_file_hunks(analysis.path, "reviewed")
+
         completed_analyses = [analysis for analysis in analyses if not analysis.skipped and not analysis.errored]
         failed_analyses = [analysis for analysis in analyses if analysis.errored]
         skipped_analyses = [analysis for analysis in analyses if analysis.skipped]
 
         all_issues = [issue for analysis in completed_analyses for issue in analysis.issues]
         has_high_or_critical = any(issue.severity in {"high", "critical"} for issue in all_issues)
+        missing_source_count = len(missing_patch_paths) + sum(
+            1 for a in failed_analyses if a.error_reason == "missing_patch"
+        )
+        if manifest is not None:
+            if not manifest.snapshot_consistent or manifest.api_truncated:
+                missing_source_count += 1
+            coverage_override = manifest.coverage_status()
+            manifest_counts = manifest.hunk_counts()
+            deferred_count = manifest_counts["deferred"]
+        else:
+            coverage_override = None
+            deferred_count = 0
+
         facts = ReviewFacts(
-            eligible_count=len(files),
+            eligible_count=len(files) + len(deferred_paths) + len(missing_patch_paths),
             completed_count=len(completed_analyses),
-            failed_count=len(failed_analyses),
+            failed_count=len(failed_analyses) + (1 if deferred_count > 0 else 0),
             skipped_required_count=len(skipped_analyses),
+            missing_source_count=missing_source_count,
+            coverage_override=coverage_override,
             has_open_finding=bool(all_issues),
             open_high_or_critical_unverified=has_high_or_critical,
             publication_mode=self.settings.publication_mode,
@@ -137,6 +192,7 @@ class ReviewService:
             pull_request=pull_request,
             overflow_issues=overflow_issues,
             comments=comments,
+            manifest=manifest,
         )
         return ReviewOutput(
             event=decision.github_event,
@@ -146,20 +202,94 @@ class ReviewService:
             coverage=decision.coverage,
             recommendation=decision.recommendation,
             reasons=decision.reasons,
+            deferred_paths=deferred_paths,
+            missing_patch_paths=missing_patch_paths,
         )
 
     async def _review_file(self, file: ChangedFile, pull_request: PullRequestContext) -> FileReview:
+        if not file.patch and file.status != "renamed":
+            return FileReview(
+                path=file.path,
+                assessment="COMMENT",
+                summary="Diff patch unavailable; manual inspection required.",
+                issues=[],
+                patch="",
+                errored=True,
+                error_reason="missing_patch",
+            )
+
         if self._should_skip_simple_change(file):
             return FileReview(
                 path=file.path,
                 assessment="COMMENT",
-                summary="Skipped trivial change",
+                summary="Skipped comment-only or whitespace-only change",
                 skipped=True,
-                skip_reason="trivial change",
+                skip_reason="comment_or_whitespace_only",
                 patch=file.patch,
             )
 
-        prompt = self._build_review_prompt(file, pull_request)
+        hunks = parse_hunks(file.patch, path=file.path)
+        if hunks:
+            mf = ManifestFile(
+                path=file.path,
+                previous_path=file.previous_path,
+                change_status=file.status,
+                status="eligible",
+                additions=file.additions,
+                deletions=file.deletions,
+                changes=file.additions + file.deletions,
+                size_bytes=file.size_bytes,
+                patch=file.patch,
+                hunks=hunks,
+            )
+            chunks = split_file_chunks(
+                mf,
+                head_content=file.content,
+                base_content=file.base_content,
+                max_patch_chars=self.settings.max_patch_chars,
+                max_context_chars=self.settings.max_file_context_chars,
+            )
+        else:
+            chunks = []
+
+        if len(chunks) <= 1:
+            return await self._review_chunk(file, pull_request, chunks[0] if chunks else None)
+
+        chunk_reviews: list[FileReview] = []
+        for chunk in chunks:
+            chunk_reviews.append(await self._review_chunk(file, pull_request, chunk))
+
+        merged_issues: list[ReviewIssue] = []
+        seen_keys: set[tuple[int, str]] = set()
+        for rev in chunk_reviews:
+            for issue in rev.issues:
+                key = (issue.line, issue.message)
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    merged_issues.append(issue)
+
+        assessment = "COMMENT"
+        if any(r.assessment == "REQUEST_CHANGES" for r in chunk_reviews):
+            assessment = "REQUEST_CHANGES"
+        elif all(r.assessment == "APPROVE" for r in chunk_reviews):
+            assessment = "APPROVE"
+
+        summaries = [r.summary for r in chunk_reviews if r.summary]
+        return FileReview(
+            path=file.path,
+            assessment=assessment,
+            summary=" ".join(summaries[:3]) or "Reviewed across multiple chunks.",
+            issues=merged_issues,
+            patch=file.patch,
+        )
+
+    async def _review_chunk(
+        self,
+        file: ChangedFile,
+        pull_request: PullRequestContext,
+        chunk: DiffChunk | None,
+    ) -> FileReview:
+        prompt = self._build_review_prompt(file, pull_request, chunk=chunk)
         messages = [
             {"role": "system", "content": REVIEW_SYSTEM_PROMPT},
             {"role": "user", "content": prompt},
@@ -196,9 +326,24 @@ class ReviewService:
             )
             return self._parse_review_response(repaired, file)
 
-    def _build_review_prompt(self, file: ChangedFile, pull_request: PullRequestContext) -> str:
-        truncated_patch = file.patch[: self.settings.max_patch_chars]
-        truncated_content = file.content[: self.settings.max_file_context_chars]
+    def _build_review_prompt(
+        self,
+        file: ChangedFile,
+        pull_request: PullRequestContext,
+        *,
+        chunk: DiffChunk | None = None,
+    ) -> str:
+        patch_text = chunk.patch if chunk is not None else file.patch
+        head_context = (
+            chunk.head_context if chunk is not None and chunk.head_context else file.content[: self.settings.max_file_context_chars]
+        )
+        base_context = chunk.base_context if chunk is not None else file.base_content[: self.settings.max_file_context_chars]
+        previous_line = f"Previous path: {file.previous_path}\n" if file.previous_path else ""
+        base_section = (
+            f"\nPrevious file content (base revision, numbered):\n```text\n{base_context}\n```\n"
+            if base_context and file.status in {"removed", "renamed"}
+            else ""
+        )
         return f"""
 Review this pull request change.
 
@@ -207,13 +352,14 @@ PR description:
 {pull_request.body or "No description provided"}
 
 File: {file.path}
-Status: {file.status}
+{previous_line}Status: {file.status}
 Additions: {file.additions}
 Deletions: {file.deletions}
 
 Rules:
 - Focus on the changed code, not the entire repository.
 - For modified files, only report inline issues on added lines in the diff.
+- For removed files, check whether deleted logic or guards break callers or contracts.
 - Avoid low-value praise and cosmetic comments.
 - Reason through correctness, failure paths, regressions, and test impact before deciding there is no issue.
 - If the change is safe, explain why briefly in the file summary.
@@ -221,14 +367,14 @@ Rules:
 
 Unified diff:
 ```diff
-{truncated_patch or "Patch unavailable"}
+{patch_text or "Patch unavailable"}
 ```
 
 Current file content:
 ```text
-{truncated_content or "Content unavailable"}
+{head_context or "Content unavailable"}
 ```
-
+{base_section}
 Return JSON using this schema:
 {{
   "assessment": "APPROVE|COMMENT|REQUEST_CHANGES",
@@ -291,6 +437,7 @@ Return JSON using this schema:
         pull_request: PullRequestContext,
         overflow_issues: list[tuple[str, ReviewIssue]],
         comments: list[ReviewComment],
+        manifest: ReviewManifest | None = None,
     ) -> str:
         if not completed_analyses:
             return self._compose_structured_summary(
@@ -302,10 +449,12 @@ Return JSON using this schema:
                     skipped_analyses=skipped_analyses,
                     overflow_issues=overflow_issues,
                     comments=comments,
+                    manifest=manifest,
                 ),
                 analyses=analyses,
                 overflow_issues=overflow_issues,
                 comments=comments,
+                manifest=manifest,
             )
 
         issue_count = sum(len(analysis.issues) for analysis in completed_analyses)
@@ -319,6 +468,14 @@ Return JSON using this schema:
             [
                 *[f"- {analysis.path}: FAILED ({analysis.error_reason or 'error'})" for analysis in failed_analyses],
                 *[f"- {analysis.path}: SKIPPED ({analysis.skip_reason or 'skipped'})" for analysis in skipped_analyses],
+                *[
+                    f"- {path}: DEFERRED (not reviewed)"
+                    for path in (manifest.deferred_paths() if manifest else [])
+                ],
+                *[
+                    f"- {path}: MISSING_PATCH"
+                    for path in (manifest.missing_patch_paths() if manifest else [])
+                ],
             ]
         )
         overflow = "\n".join(
@@ -379,6 +536,7 @@ Write:
                     skipped_analyses=skipped_analyses,
                     overflow_issues=overflow_issues,
                     comments=comments,
+                    manifest=manifest,
                 )
         except Exception:
             self.logger.exception("Falling back to local summary generation")
@@ -389,6 +547,7 @@ Write:
                 skipped_analyses=skipped_analyses,
                 overflow_issues=overflow_issues,
                 comments=comments,
+                manifest=manifest,
             )
 
         return self._compose_structured_summary(
@@ -397,6 +556,7 @@ Write:
             analyses=analyses,
             overflow_issues=overflow_issues,
             comments=comments,
+            manifest=manifest,
         )
 
     def _fallback_executive_summary(
@@ -408,6 +568,7 @@ Write:
         skipped_analyses: list[FileReview],
         overflow_issues: list[tuple[str, ReviewIssue]],
         comments: list[ReviewComment],
+        manifest: ReviewManifest | None = None,
     ) -> str:
         high_risk = [
             issue
@@ -425,6 +586,12 @@ Write:
         if failed_analyses:
             failed_paths = ", ".join(f"`{a.path}`" for a in failed_analyses[:5])
             lines.append(f"- Incomplete analysis on {len(failed_analyses)} file(s): {failed_paths}.")
+        if manifest and manifest.deferred_paths():
+            deferred = ", ".join(f"`{p}`" for p in manifest.deferred_paths()[:5])
+            lines.append(f"- Deferred {len(manifest.deferred_paths())} file(s) due to limits: {deferred}.")
+        if manifest and manifest.missing_patch_paths():
+            missing = ", ".join(f"`{p}`" for p in manifest.missing_patch_paths()[:5])
+            lines.append(f"- Missing diff patch for {len(manifest.missing_patch_paths())} file(s): {missing}.")
         if skipped_analyses:
             skipped_paths = ", ".join(f"`{a.path}`" for a in skipped_analyses[:5])
             lines.append(f"- Skipped {len(skipped_analyses)} file(s) requiring coverage check: {skipped_paths}.")
@@ -442,10 +609,13 @@ Write:
         analyses: list[FileReview],
         overflow_issues: list[tuple[str, ReviewIssue]],
         comments: list[ReviewComment],
+        manifest: ReviewManifest | None = None,
     ) -> str:
         completed = [a for a in analyses if not a.skipped and not a.errored]
         failed = [a for a in analyses if a.errored]
         skipped = [a for a in analyses if a.skipped]
+        deferred_paths = manifest.deferred_paths() if manifest else []
+        missing_patch_paths = manifest.missing_patch_paths() if manifest else []
         issue_count = sum(len(analysis.issues) for analysis in completed)
         recommendation_text = self._recommendation_summary(decision.recommendation)
         badge = self._recommendation_badge(decision.recommendation)
@@ -457,10 +627,16 @@ Write:
             ("Files completed", str(len(completed))),
             ("Files failed", str(len(failed))),
             ("Files skipped", str(len(skipped))),
+            ("Files deferred", str(len(deferred_paths))),
+            ("Missing patches", str(len(missing_patch_paths))),
             ("Issues found", str(issue_count)),
             ("Inline comments", str(len(comments))),
             ("Additional issues", str(len(overflow_issues))),
         ]
+        if manifest is not None:
+            counts = manifest.hunk_counts()
+            done_hunks = counts["reviewed"] + counts["reused"]
+            overview_rows.append(("Hunk coverage", f"{done_hunks}/{counts['eligible']}"))
 
         lines = [
             "## PR Review",
@@ -482,7 +658,7 @@ Write:
             ]
         )
 
-        if analyses:
+        if analyses or deferred_paths or missing_patch_paths:
             lines.extend(
                 [
                     "",
@@ -497,6 +673,12 @@ Write:
                 lines.append(
                     f"| `{analysis.path}` | {status} | {len(analysis.issues)} | {self._sanitize_table_text(analysis.summary)} |"
                 )
+            if manifest is not None:
+                for mf in manifest.files:
+                    if mf.status in {"deferred", "missing_patch"}:
+                        lines.append(
+                            f"| `{mf.path}` | {mf.status.upper()} | 0 | {self._sanitize_table_text(mf.reason or mf.status)} |"
+                        )
 
         risk_lines = self._build_risk_lines(completed, overflow_issues)
         if risk_lines:
@@ -655,29 +837,25 @@ Write:
     def _should_skip_simple_change(self, file: ChangedFile) -> bool:
         if self.settings.review_simple_changes:
             return False
-        if file.status == "added":
+        if file.status in {"added", "removed", "renamed"}:
             return False
         added_lines = [
             line[1:].strip()
             for line in file.patch.splitlines()
-            if line.startswith("+") and not line.startswith("+++")
+            if line.startswith("+") and not line.startswith("+++ ")
         ]
         removed_lines = [
             line[1:].strip()
             for line in file.patch.splitlines()
-            if line.startswith("-") and not line.startswith("---")
+            if line.startswith("-") and not line.startswith("--- ")
         ]
-        if len(added_lines) + len(removed_lines) > 4:
-            return False
         meaningful_lines = [line for line in added_lines + removed_lines if line]
         if not meaningful_lines:
             return True
-        comment_only = all(
+        return all(
             line.startswith(("#", "//", "/*", "*", "<!--"))
             for line in meaningful_lines
         )
-        token_count = sum(len(line) for line in meaningful_lines)
-        return comment_only or token_count < 40
 
     @staticmethod
     def _extract_json_block(text: str) -> str | None:
@@ -794,26 +972,4 @@ Reply concisely. Base the answer on the current PR review findings, explain trad
 
 
 def extract_added_lines(patch: str) -> set[int]:
-    if not patch:
-        return set()
-
-    lines = set()
-    current_line = 0
-    for raw_line in patch.splitlines():
-        if raw_line.startswith("@@"):
-            match = re.match(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@", raw_line)
-            if match:
-                current_line = int(match.group(1))
-            continue
-        if raw_line.startswith("+++"):
-            continue
-        if raw_line.startswith("+"):
-            lines.add(current_line)
-            current_line += 1
-            continue
-        if raw_line.startswith(" "):
-            current_line += 1
-            continue
-        if raw_line.startswith("-"):
-            continue
-    return lines
+    return _diff_extract_added_lines(patch)

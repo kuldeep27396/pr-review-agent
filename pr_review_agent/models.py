@@ -18,6 +18,19 @@ class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
 
+class Scope(AppBaseModel):
+    installation_id: int
+    repository_id: int | str
+    pr_number: int
+
+
+class Snapshot(AppBaseModel):
+    scope: Scope
+    base_sha: str
+    merge_base_sha: str
+    head_sha: str
+
+
 class PullRequestContext(AppBaseModel):
     number: int
     title: str
@@ -25,6 +38,11 @@ class PullRequestContext(AppBaseModel):
     html_url: str
     head_sha: str
     head_ref: str
+    base_sha: str = ""
+    base_ref: str = ""
+    merge_base_sha: str = ""
+    changed_files_count: int | None = None
+    state: str = "open"
 
 
 class ChangedFile(AppBaseModel):
@@ -34,6 +52,10 @@ class ChangedFile(AppBaseModel):
     deletions: int
     patch: str = ""
     content: str = ""
+    base_content: str = ""
+    previous_path: str | None = None
+    size_bytes: int | None = None
+    hunk_ids: list[str] = Field(default_factory=list)
 
 
 class ReviewIssue(AppBaseModel):
@@ -111,6 +133,8 @@ class ReviewOutput(AppBaseModel):
     coverage: CoverageStatus = "none"
     recommendation: Recommendation = "incomplete"
     reasons: list[str] = Field(default_factory=list)
+    deferred_paths: list[str] = Field(default_factory=list)
+    missing_patch_paths: list[str] = Field(default_factory=list)
 
 
 class ReviewCommentContext(AppBaseModel):
@@ -178,11 +202,19 @@ class GitHubPullRequest(AppBaseModel):
     body: str = ""
     html_url: str = ""
     head: GitHubHead
+    base: GitHubHead | None = None
+    changed_files: int | None = None
+    state: str = "open"
 
     @field_validator("title", "body", "html_url", mode="before")
     @classmethod
     def _normalize_nullable_text(cls, value: Any) -> str:
         return "" if value is None else str(value)
+
+    @field_validator("state", mode="before")
+    @classmethod
+    def _normalize_state(cls, value: Any) -> str:
+        return "open" if value is None else str(value)
 
     def to_context(self) -> PullRequestContext:
         return PullRequestContext(
@@ -192,6 +224,10 @@ class GitHubPullRequest(AppBaseModel):
             html_url=self.html_url,
             head_sha=self.head.sha,
             head_ref=self.head.ref,
+            base_sha=self.base.sha if self.base else "",
+            base_ref=self.base.ref if self.base else "",
+            changed_files_count=self.changed_files,
+            state=self.state,
         )
 
 
@@ -255,6 +291,13 @@ class GitHubChangedFile(AppBaseModel):
     deletions: int = 0
     changes: int = 0
     patch: str = ""
+    previous_filename: str | None = None
+    sha: str | None = None
+
+    @field_validator("patch", mode="before")
+    @classmethod
+    def _normalize_nullable_patch(cls, value: Any) -> str:
+        return "" if value is None else str(value)
 
 
 class GitHubReviewRecord(AppBaseModel):
@@ -266,5 +309,10 @@ class GitHubCompareFile(AppBaseModel):
     filename: str
 
 
+class GitHubMergeBaseCommit(AppBaseModel):
+    sha: str
+
+
 class GitHubCompareResponse(AppBaseModel):
     files: list[GitHubCompareFile] = Field(default_factory=list)
+    merge_base_commit: GitHubMergeBaseCommit | None = None

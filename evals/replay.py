@@ -66,6 +66,60 @@ class ReviewCase(BaseModel):
     base: dict[str, str] = Field(default_factory=dict)
     head_changes: dict[str, HeadChange] = Field(default_factory=dict)
     responses: list[Any] = Field(default_factory=list)
+    pydantic_ai_responses: dict[str, Any] = Field(default_factory=dict)
+
+
+SUPPORTED_ENGINES = ("legacy", "pydantic_ai")
+
+
+def _validate_engine(engine: str) -> str:
+    if engine not in SUPPORTED_ENGINES:
+        raise ValueError(f"Unsupported engine {engine!r}; expected one of {SUPPORTED_ENGINES}")
+    return engine
+
+
+class ScriptedPydanticAIModel:
+    def __init__(self, fixture: dict[str, Any], case_id: str) -> None:
+        from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+        from pydantic_ai.models.function import FunctionModel
+
+        self.fixture = fixture
+        self.case_id = case_id
+        self.attempts = 0
+        self._ModelResponse = ModelResponse
+        self._TextPart = TextPart
+        self._ToolCallPart = ToolCallPart
+        self.model = FunctionModel(self._respond)
+
+    def _respond(self, messages: Any, info: Any) -> Any:
+        self.attempts += 1
+        if not self.fixture:
+            raise ValueError(f"Missing pydantic_ai fixture responses for case {self.case_id!r}")
+        tool_name = info.output_tools[0].name if getattr(info, "output_tools", None) else "final_result"
+        prompt_text = str(messages)
+        is_verifier = "Claim:" in prompt_text and "Evidence:" in prompt_text
+        key = "verifier" if is_verifier else "specialist"
+        payload = self.fixture.get(key)
+        if payload is None:
+            if is_verifier:
+                return self._ModelResponse(
+                    parts=[
+                        self._ToolCallPart(
+                            tool_name=tool_name,
+                            args={"status": "probable", "reason": "Offline fixture default.", "evidence_refs": []},
+                        )
+                    ]
+                )
+            raise ValueError(f"Missing pydantic_ai {key!r} fixture for case {self.case_id!r}")
+        if isinstance(payload, dict) and "error" in payload:
+            err_type = payload["error"]
+            msg = payload.get("message", "scripted error")
+            if err_type == "TimeoutError":
+                raise TimeoutError(msg)
+            raise RuntimeError(msg)
+        if isinstance(payload, dict) and "raw_text" in payload:
+            return self._ModelResponse(parts=[self._TextPart(str(payload["raw_text"]))])
+        return self._ModelResponse(parts=[self._ToolCallPart(tool_name=tool_name, args=payload)])
 
 
 class SuiteReport(BaseModel):
@@ -257,9 +311,16 @@ def load_suite(suite: str = "regression") -> tuple[list[ReviewCase], dict[str, E
     responses_data = json.loads((CASES_DIR / "responses.json").read_text(encoding="utf-8"))
 
     responses_map = responses_data.get("responses", {})
+    pai_map = responses_data.get("pydantic_ai_responses", {})
     cases: list[ReviewCase] = []
     for raw in inputs_data.get("cases", []):
-        case = ReviewCase.model_validate({**raw, "responses": responses_map.get(raw["id"], [])})
+        case = ReviewCase.model_validate(
+            {
+                **raw,
+                "responses": responses_map.get(raw["id"], []),
+                "pydantic_ai_responses": pai_map.get(raw["id"], {}),
+            }
+        )
         cases.append(case)
     expected = {
         cid: ExpectedReview.model_validate(payload)
@@ -269,9 +330,10 @@ def load_suite(suite: str = "regression") -> tuple[list[ReviewCase], dict[str, E
 
 
 async def replay_async(case: ReviewCase, engine: str = "legacy") -> RecordedReview:
+    _validate_engine(engine)
     started = time.perf_counter()
     build_sha = _build_sha()
-    settings = _make_settings(case.settings_overrides)
+    settings = _make_settings({**case.settings_overrides, "review_engine": engine})
     snapshot_id = f"{case.base_sha}..{case.head_sha}"
 
     with offline_network_guard():
@@ -324,7 +386,8 @@ async def replay_async(case: ReviewCase, engine: str = "legacy") -> RecordedRevi
             )
 
         if case.kind == "webhook_error":
-            ctx = AppContext(settings)
+            pai_script = ScriptedPydanticAIModel(case.pydantic_ai_responses, case.id) if engine == "pydantic_ai" else None
+            ctx = AppContext(settings, pydantic_ai_model=pai_script.model if pai_script else None)
             try:
                 ctx.pr_review_graph = AsyncMock()
                 ctx.pr_review_graph.ainvoke.side_effect = RuntimeError("simulated graph failure")
@@ -373,8 +436,15 @@ async def replay_async(case: ReviewCase, engine: str = "legacy") -> RecordedRevi
 
         gh = FixtureGitHubClient(case, settings)
         llm = ScriptedLLMClient(case.responses)
+        pai_script = ScriptedPydanticAIModel(case.pydantic_ai_responses, case.id) if engine == "pydantic_ai" else None
         logger = logging.getLogger("evals.replay")
-        graph = build_pr_review_graph(settings, gh, llm, logger)
+        graph = build_pr_review_graph(
+            settings,
+            gh,
+            llm,
+            logger,
+            pydantic_ai_model=pai_script.model if pai_script else None,
+        )
         payload = PullRequestWebhookPayload.model_validate(
             {
                 "action": "opened",
@@ -410,7 +480,7 @@ async def replay_async(case: ReviewCase, engine: str = "legacy") -> RecordedRevi
             build_sha=build_sha,
             snapshot_id=snapshot_id,
             policy_version=policy_version,
-            engine=engine,
+            engine=settings.review_engine,
             model_version=settings.review_model,
             prompt_version="v1",
             budget={"max_files_to_review": settings.max_files_to_review, "max_comments_per_review": settings.max_comments_per_review},
@@ -422,13 +492,14 @@ async def replay_async(case: ReviewCase, engine: str = "legacy") -> RecordedRevi
             body=review.body if review else "",
             deferred_paths=review.deferred_paths if review else [],
             elapsed_ms=(time.perf_counter() - started) * 1000,
-            provider_attempts=llm.attempts,
+            provider_attempts=pai_script.attempts if pai_script is not None else llm.attempts,
             input_tokens=llm.input_tokens,
             output_tokens=llm.output_tokens,
         )
 
 
 def replay(case: ReviewCase, engine: str = "legacy") -> RecordedReview:
+    _validate_engine(engine)
     return asyncio.run(replay_async(case, engine=engine))
 
 
@@ -439,6 +510,7 @@ def run_suite(
     engine: str = "legacy",
     output_path: str | None = None,
 ) -> SuiteReport:
+    _validate_engine(engine)
     if not offline:
         raise ValueError("Live evaluation requires PR 13 provider allowlist and spend cap")
     cases, expected_map = load_suite(suite)
@@ -474,7 +546,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Offline PR review replay harness")
     parser.add_argument("--suite", default="regression")
     parser.add_argument("--offline", action="store_true", default=False)
-    parser.add_argument("--engine", default="legacy")
+    parser.add_argument("--engine", default="legacy", choices=SUPPORTED_ENGINES)
     parser.add_argument("--output", default=None)
     args = parser.parse_args()
 

@@ -29,8 +29,11 @@ jobs:
       - name: Run tests
         run: python -m unittest discover -s tests
 
-      - name: Run offline replay suite
-        run: python -m evals.replay --suite regression --offline
+      - name: Run offline replay suite (legacy)
+        run: python -m evals.replay --suite regression --offline --engine legacy
+
+      - name: Run offline replay suite (pydantic_ai)
+        run: python -m evals.replay --suite regression --offline --engine pydantic_ai
 
       - name: Compile package
         run: python -m compileall pr_review_agent evals tests app.py

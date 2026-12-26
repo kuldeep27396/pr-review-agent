@@ -9,8 +9,9 @@ Versioned, sanitized fixtures live under `evals/cases/`:
 Run the suite offline:
 
 ```bash
-python -m evals.replay --suite regression --offline
-python -m evals.replay --suite regression --offline --output reports/baseline.json
+python -m evals.replay --suite regression --offline --engine legacy
+python -m evals.replay --suite regression --offline --engine pydantic_ai
+python -m evals.replay --suite regression --offline --engine legacy --output reports/baseline.json
 ```
 
 Any attempted socket or `httpx` request fails the run immediately.

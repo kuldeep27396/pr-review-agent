@@ -85,5 +85,178 @@
       {"assessment": "APPROVE", "summary": "Module renamed with minor return change.", "issues": []},
       "- Rename reviewed."
     ]
+  },
+  "pydantic_ai_responses": {
+    "r01-provider-timeout": {
+      "specialist": {"error": "TimeoutError", "message": "simulated timeout"}
+    },
+    "r02-invalid-json": {
+      "specialist": {"raw_text": "not json"}
+    },
+    "r03-short-boundary-edit": {
+      "specialist": {"summary": "Boundary checked.", "candidates": [], "limitations": [], "refused": false}
+    },
+    "r04-missing-patch": {
+      "specialist": {"summary": "No patch.", "candidates": [], "limitations": [], "refused": false}
+    },
+    "r05-capped-11-files": {
+      "specialist": {"summary": "Reviewed file safely.", "candidates": [], "limitations": [], "refused": false}
+    },
+    "r06-followup-note": {
+      "specialist": {"summary": "Unrelated edit looks fine.", "candidates": [], "limitations": [], "refused": false}
+    },
+    "r07-low-severity-bug": {
+      "specialist": {
+        "summary": "Minor formatting defect.",
+        "candidates": [
+          {
+            "category": "bug",
+            "severity": "low",
+            "affected_symbol": "label",
+            "primary_location": "fmt.py:1",
+            "attribution": "introduced",
+            "trigger": "label('x')",
+            "expected": "'x'",
+            "actual": "Leading space in label.",
+            "impact": "Formatting regression.",
+            "suggested_fix": "Strip leading space.",
+            "regression_test": "assert label('x') == 'x'",
+            "evidence_refs": [
+              {"repository_id": "o/r", "commit_sha": "head-r07", "path": "fmt.py", "start_line": 1, "end_line": 1, "quote": "def label(x): return f' {x}'"}
+            ]
+          }
+        ],
+        "limitations": [],
+        "refused": false
+      },
+      "verifier": {
+        "status": "confirmed",
+        "reason": "Verified leading space.",
+        "evidence_refs": [
+          {"repository_id": "o/r", "commit_sha": "head-r07", "path": "fmt.py", "start_line": 1, "end_line": 1, "quote": "def label(x): return f' {x}'"}
+        ]
+      }
+    },
+    "r09-inline-priority": {
+      "specialist": {
+        "summary": "Two issues found.",
+        "candidates": [
+          {
+            "category": "maintainability",
+            "severity": "low",
+            "affected_symbol": "a",
+            "primary_location": "auth.py:1",
+            "attribution": "introduced",
+            "trigger": "read",
+            "expected": "clear name",
+            "actual": "Minor naming issue.",
+            "impact": "Readability.",
+            "suggested_fix": "Rename a.",
+            "regression_test": "",
+            "evidence_refs": [
+              {"repository_id": "o/r", "commit_sha": "head-r09", "path": "auth.py", "start_line": 1, "end_line": 1, "quote": "a = 10"}
+            ]
+          },
+          {
+            "category": "security",
+            "severity": "high",
+            "affected_symbol": "b",
+            "primary_location": "auth.py:2",
+            "attribution": "introduced",
+            "trigger": "threshold check",
+            "expected": "validated threshold",
+            "actual": "Auth bypass threshold.",
+            "impact": "Unauthorized access risk.",
+            "suggested_fix": "Validate threshold.",
+            "regression_test": "test threshold rejected",
+            "evidence_refs": [
+              {"repository_id": "o/r", "commit_sha": "head-r09", "path": "auth.py", "start_line": 2, "end_line": 2, "quote": "b = 20"}
+            ]
+          }
+        ],
+        "limitations": [],
+        "refused": false
+      },
+      "verifier": {
+        "status": "probable",
+        "reason": "Worth validating threshold; keep non-blocking in offline fixture.",
+        "evidence_refs": [
+          {"repository_id": "o/r", "commit_sha": "head-r09", "path": "auth.py", "start_line": 2, "end_line": 2, "quote": "b = 20"}
+        ]
+      }
+    },
+    "clean-helper": {
+      "specialist": {"summary": "Type annotations only; behavior unchanged.", "candidates": [], "limitations": [], "refused": false}
+    },
+    "caller-return-type-bug": {
+      "specialist": {
+        "summary": "calc.total returns tuple while invoice.py adds an int.",
+        "candidates": [
+          {
+            "category": "bug",
+            "severity": "high",
+            "affected_symbol": "total",
+            "primary_location": "calc.py:2",
+            "attribution": "introduced",
+            "trigger": "invoice.py computes total() + 2",
+            "expected": "numeric return type",
+            "actual": "tuple-used-as-number: calc.py returns tuple (10, 0) but invoice.py computes total() + 2.",
+            "impact": "TypeError at runtime.",
+            "suggested_fix": "Keep numeric return type or update callers.",
+            "regression_test": "test invoice total",
+            "evidence_refs": [
+              {"repository_id": "o/r", "commit_sha": "head-ctb", "path": "calc.py", "start_line": 2, "end_line": 2, "quote": "return (10, 0)"}
+            ]
+          }
+        ],
+        "limitations": [],
+        "refused": false
+      },
+      "verifier": {
+        "status": "probable",
+        "reason": "Incompatible tuple return breaks numeric caller.",
+        "evidence_refs": [
+          {"repository_id": "o/r", "commit_sha": "head-ctb", "path": "calc.py", "start_line": 2, "end_line": 2, "quote": "return (10, 0)"}
+        ]
+      }
+    },
+    "caller-return-type-safe": {
+      "specialist": {"summary": "Caller unpacks tuple cleanly.", "candidates": [], "limitations": [], "refused": false}
+    },
+    "removed-guard-function": {
+      "specialist": {
+        "summary": "Removed require_admin guard; verify callers enforce auth.",
+        "candidates": [
+          {
+            "category": "security",
+            "severity": "high",
+            "affected_symbol": "require_admin",
+            "primary_location": "guard.py:1",
+            "attribution": "introduced",
+            "trigger": "admin check removed",
+            "expected": "authorization guard enforced",
+            "actual": "Removed admin check may leave callers unprotected.",
+            "impact": "Potential auth bypass.",
+            "suggested_fix": "Ensure authorization guard remains enforced.",
+            "regression_test": "test unauthorized denied",
+            "evidence_refs": [
+              {"repository_id": "o/r", "commit_sha": "base-rm", "path": "guard.py", "start_line": 1, "end_line": 1, "quote": "def require_admin(user):"}
+            ]
+          }
+        ],
+        "limitations": [],
+        "refused": false
+      },
+      "verifier": {
+        "status": "probable",
+        "reason": "Guard deletion needs caller check.",
+        "evidence_refs": [
+          {"repository_id": "o/r", "commit_sha": "base-rm", "path": "guard.py", "start_line": 1, "end_line": 1, "quote": "def require_admin(user):"}
+        ]
+      }
+    },
+    "renamed-symbol-module": {
+      "specialist": {"summary": "Module renamed with minor return change.", "candidates": [], "limitations": [], "refused": false}
+    }
   }
 }

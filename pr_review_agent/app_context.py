@@ -202,6 +202,8 @@ class AppContext:
                 pr_number,
                 installation_token,
             )
+            if pr_context.state != "open":
+                return RunResult(status="superseded", error_code="pr_closed")
             fetched_snapshot = Snapshot(
                 scope=Scope(
                     installation_id=installation_id,
@@ -251,25 +253,41 @@ class AppContext:
                 state,
                 config={"configurable": {"thread_id": run_id}},
             )
-            receipt = self.graph_runtime.receipts.get(run_id)
-            if isinstance(result_state, dict) and result_state.get("skip_reason") == "snapshot_changed":
+            skip_reason = result_state.get("skip_reason") if isinstance(result_state, dict) else ""
+            if skip_reason == "snapshot_changed":
                 return RunResult(status="superseded", error_code="snapshot_changed")
+            receipt = self.graph_runtime.receipts.get(run_id)
             if receipt is not None and receipt.state == "superseded":
                 return RunResult(status="superseded", error_code="review_superseded")
             if receipt is not None and receipt.state in {"publishing", "ambiguous"}:
                 return RunResult(status="retry", error_code="review_reconciliation_required")
-            review: ReviewOutput | None = self.graph_runtime.reviews.get(run_id)
+            if skip_reason in {"ignored by keyword", "already reviewed commit"}:
+                return RunResult(status="succeeded")
             effective_settings = self.graph_runtime.effective_settings.get(run_id) or self.settings
+            if effective_settings.publication_mode in ("off", "shadow"):
+                return RunResult(status="succeeded")
+            review: ReviewOutput | None = self.graph_runtime.reviews.get(run_id)
             review_service = self.create_review_service(effective_settings)
             reply = await review_service.answer_pull_request_comment(command_text, pr_context, review)
-            if effective_settings.publication_mode not in ("off", "shadow"):
-                await self.github_client.post_issue_comment(
-                    owner,
-                    repo,
-                    pr_number,
-                    reply,
-                    installation_token,
-                )
+            reply_receipt = await self.publisher.publish(
+                run_id,
+                Decision(coverage="complete", recommendation="no_findings", github_event="COMMENT"),
+                review=ReviewOutput(event="COMMENT", body="", comments=[], analyses=[]),
+                owner=owner,
+                repo=repo,
+                snapshot=fetched_snapshot,
+                installation_token=installation_token,
+                publication_mode=effective_settings.publication_mode,
+                lease=lease,
+                kind="reply",
+                target_key=f"issue-comment:{payload.comment.id}",
+                reply_body=reply,
+                in_reply_to=None,
+            )
+            if reply_receipt.state == "superseded":
+                return RunResult(status="superseded", error_code="reply_superseded")
+            if reply_receipt.state in {"publishing", "ambiguous"}:
+                return RunResult(status="retry", error_code="ambiguous_reply_publication")
             self.logger.info(
                 "Posted staff review reply owner=%s repo=%s pr=%s reran_review=%s",
                 owner,

@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from pr_review_agent.jobs import JobStore, Lease
 from pr_review_agent.models import (
+    GitHubIssueComment,
     GitHubReviewComment,
     GitHubReviewRecord,
     PullRequestContext,
@@ -376,6 +377,29 @@ def find_matching_remote_reply(
     return "matched", str(matches[0].id)
 
 
+def find_matching_remote_issue_comment(
+    comments: list[GitHubIssueComment],
+    *,
+    operation_id: str,
+    expected_bot_login: str | None = None,
+) -> tuple[Literal["none", "matched", "ambiguous"], str | None]:
+    matches: list[GitHubIssueComment] = []
+    for comment in comments:
+        if extract_operation_marker(comment.body or "") != operation_id:
+            continue
+        if comment.user is None or comment.user.type != "Bot":
+            continue
+        if expected_bot_login and comment.user.login.lower() != expected_bot_login.lower():
+            continue
+        matches.append(comment)
+
+    if not matches:
+        return "none", None
+    if len(matches) > 1:
+        return "ambiguous", None
+    return "matched", str(matches[0].id)
+
+
 class Publisher:
     def __init__(
         self,
@@ -396,6 +420,7 @@ class Publisher:
         self,
         *,
         kind: PublicationKind,
+        target_key: str,
         operation_id: str,
         owner: str,
         repo: str,
@@ -414,7 +439,21 @@ class Publisher:
                 commit_id=commit_id,
                 expected_bot_login=self.expected_bot_login,
             )
+        if kind == "reply" and target_key.startswith("issue-comment:"):
+            if hasattr(self.github_client, "list_issue_comments"):
+                existing_issue_comments = await self.github_client.list_issue_comments(
+                    owner, repo, pr_number, installation_token
+                )
+                if isinstance(existing_issue_comments, list):
+                    return find_matching_remote_issue_comment(
+                        existing_issue_comments,
+                        operation_id=operation_id,
+                        expected_bot_login=self.expected_bot_login,
+                    )
+            return "none", None
         if kind == "reply" and hasattr(self.github_client, "list_review_comments"):
+            if not in_reply_to or in_reply_to <= 0:
+                raise ValueError("review comment reply requires a positive in_reply_to comment ID")
             existing_comments = await self.github_client.list_review_comments(
                 owner, repo, pr_number, installation_token
             )
@@ -422,10 +461,99 @@ class Publisher:
                 return find_matching_remote_reply(
                     existing_comments,
                     operation_id=operation_id,
-                    in_reply_to=in_reply_to or 0,
+                    in_reply_to=in_reply_to,
                     expected_bot_login=self.expected_bot_login,
                 )
         return "none", None
+
+    async def _verify_publish_preconditions(
+        self,
+        *,
+        intent: PublicationIntent,
+        run_id: str,
+        kind: PublicationKind,
+        target_key: str,
+        owner: str,
+        repo: str,
+        snapshot: Snapshot,
+        installation_token: str,
+        publication_mode: PublicationMode,
+        lease: Lease | None,
+        emergency_off_check: Any,
+    ) -> PublicationReceipt | None:
+        if emergency_off_check is not None and emergency_off_check():
+            await self.store.update_state(intent.operation_id, "skipped", error_code="emergency_off")
+            return PublicationReceipt(
+                operation_id=intent.operation_id,
+                run_id=run_id,
+                kind=kind,
+                target_key=target_key,
+                state="skipped",
+                intended_commit_sha=snapshot.head_sha,
+                reason="emergency publication switch disabled",
+            )
+        if publication_mode in ("off", "shadow"):
+            await self.store.update_state(intent.operation_id, "skipped", error_code=f"mode_{publication_mode}")
+            return PublicationReceipt(
+                operation_id=intent.operation_id,
+                run_id=run_id,
+                kind=kind,
+                target_key=target_key,
+                state="skipped",
+                intended_commit_sha=snapshot.head_sha,
+                reason=f"suppressed by mode {publication_mode}",
+            )
+        if self.job_store is not None:
+            if lease is not None and not await self.job_store.heartbeat(lease):
+                await self.store.update_state(intent.operation_id, "superseded", error_code="lease_lost")
+                return PublicationReceipt(
+                    operation_id=intent.operation_id,
+                    run_id=run_id,
+                    kind=kind,
+                    target_key=target_key,
+                    state="superseded",
+                    intended_commit_sha=snapshot.head_sha,
+                    reason="lease no longer active",
+                )
+            if not await self.job_store.is_latest_generation(run_id):
+                await self.store.update_state(intent.operation_id, "superseded", error_code="stale_generation")
+                return PublicationReceipt(
+                    operation_id=intent.operation_id,
+                    run_id=run_id,
+                    kind=kind,
+                    target_key=target_key,
+                    state="superseded",
+                    intended_commit_sha=snapshot.head_sha,
+                    reason="newer run superseded this generation",
+                )
+        current_pr: PullRequestContext = await self.github_client.get_pull_request(
+            owner, repo, snapshot.scope.pr_number, installation_token
+        )
+        if current_pr.state != "open":
+            await self.store.update_state(intent.operation_id, "superseded", error_code="pr_closed")
+            return PublicationReceipt(
+                operation_id=intent.operation_id,
+                run_id=run_id,
+                kind=kind,
+                target_key=target_key,
+                state="superseded",
+                intended_commit_sha=snapshot.head_sha,
+                reason="pull request is no longer open",
+            )
+        if current_pr.head_sha != snapshot.head_sha or (
+            snapshot.base_sha and current_pr.base_sha and current_pr.base_sha != snapshot.base_sha
+        ):
+            await self.store.update_state(intent.operation_id, "superseded", error_code="snapshot_changed")
+            return PublicationReceipt(
+                operation_id=intent.operation_id,
+                run_id=run_id,
+                kind=kind,
+                target_key=target_key,
+                state="superseded",
+                intended_commit_sha=snapshot.head_sha,
+                reason="PR base or head changed before publication",
+            )
+        return None
 
     async def publish(
         self,
@@ -505,6 +633,7 @@ class Publisher:
             try:
                 match_status, found_id = await self._lookup_remote(
                     kind=kind,
+                    target_key=target_key,
                     operation_id=intent.operation_id,
                     owner=owner,
                     repo=repo,
@@ -543,18 +672,6 @@ class Publisher:
                 reason="uncertain prior write; lookup-only reconciliation found no unique match",
             )
 
-        if emergency_off_check is not None and emergency_off_check():
-            await self.store.update_state(intent.operation_id, "skipped", error_code="emergency_off")
-            return PublicationReceipt(
-                operation_id=intent.operation_id,
-                run_id=run_id,
-                kind=kind,
-                target_key=target_key,
-                state="skipped",
-                intended_commit_sha=snapshot.head_sha,
-                reason="emergency publication switch disabled",
-            )
-
         if guarded_event is None or publication_mode in ("off", "shadow"):
             await self.store.update_state(intent.operation_id, "skipped", error_code=f"mode_{publication_mode}")
             return PublicationReceipt(
@@ -567,128 +684,78 @@ class Publisher:
                 reason=f"suppressed by mode {publication_mode}",
             )
 
-        if self.job_store is not None:
-            if lease is not None and not await self.job_store.heartbeat(lease):
-                await self.store.update_state(intent.operation_id, "superseded", error_code="lease_lost")
-                return PublicationReceipt(
-                    operation_id=intent.operation_id,
-                    run_id=run_id,
-                    kind=kind,
-                    target_key=target_key,
-                    state="superseded",
-                    intended_commit_sha=snapshot.head_sha,
-                    reason="lease no longer active",
-                )
-            if not await self.job_store.is_latest_generation(run_id):
-                await self.store.update_state(intent.operation_id, "superseded", error_code="stale_generation")
-                return PublicationReceipt(
-                    operation_id=intent.operation_id,
-                    run_id=run_id,
-                    kind=kind,
-                    target_key=target_key,
-                    state="superseded",
-                    intended_commit_sha=snapshot.head_sha,
-                    reason="newer run superseded this generation",
-                )
-
-        # Confirm open PR and exact matching base/head immediately before write.
-        current_pr: PullRequestContext = await self.github_client.get_pull_request(
-            owner, repo, snapshot.scope.pr_number, installation_token
+        blocked = await self._verify_publish_preconditions(
+            intent=intent,
+            run_id=run_id,
+            kind=kind,
+            target_key=target_key,
+            owner=owner,
+            repo=repo,
+            snapshot=snapshot,
+            installation_token=installation_token,
+            publication_mode=publication_mode,
+            lease=lease,
+            emergency_off_check=emergency_off_check,
         )
-        if current_pr.state != "open":
-            await self.store.update_state(intent.operation_id, "superseded", error_code="pr_closed")
+        if blocked is not None:
+            return blocked
+
+        is_issue_comment_reply = kind == "reply" and target_key.startswith("issue-comment:")
+        if kind == "reply" and not is_issue_comment_reply and (not in_reply_to or in_reply_to <= 0):
+            raise ValueError("review comment reply requires a positive in_reply_to comment ID")
+
+        match_status, remote_id = await self._lookup_remote(
+            kind=kind,
+            target_key=target_key,
+            operation_id=intent.operation_id,
+            owner=owner,
+            repo=repo,
+            pr_number=snapshot.scope.pr_number,
+            installation_token=installation_token,
+            commit_id=snapshot.head_sha,
+            in_reply_to=in_reply_to,
+        )
+        if match_status == "matched":
+            await self.store.update_state(intent.operation_id, "published", remote_id=remote_id)
             return PublicationReceipt(
                 operation_id=intent.operation_id,
                 run_id=run_id,
                 kind=kind,
                 target_key=target_key,
-                state="superseded",
+                state="published",
+                remote_id=remote_id,
                 intended_commit_sha=snapshot.head_sha,
-                reason="pull request is no longer open",
+                reconciled=True,
+                reason="reconciled existing remote operation",
             )
-        if current_pr.head_sha != snapshot.head_sha or (
-            snapshot.base_sha and current_pr.base_sha and current_pr.base_sha != snapshot.base_sha
-        ):
-            await self.store.update_state(intent.operation_id, "superseded", error_code="snapshot_changed")
+        if match_status == "ambiguous":
+            await self.store.update_state(intent.operation_id, "ambiguous", error_code="ambiguous_remote_match")
             return PublicationReceipt(
                 operation_id=intent.operation_id,
                 run_id=run_id,
                 kind=kind,
                 target_key=target_key,
-                state="superseded",
+                state="ambiguous",
                 intended_commit_sha=snapshot.head_sha,
-                reason="PR base or head changed before publication",
+                reason="ambiguous remote matches; held for operator reconciliation",
             )
 
-        if kind == "review":
-            existing_reviews = await self.github_client.list_reviews(
-                owner, repo, snapshot.scope.pr_number, installation_token
-            )
-            match_status, remote_id = find_matching_remote_review(
-                existing_reviews,
-                operation_id=intent.operation_id,
-                commit_id=snapshot.head_sha,
-                expected_bot_login=self.expected_bot_login,
-            )
-            if match_status == "matched":
-                await self.store.update_state(intent.operation_id, "published", remote_id=remote_id)
-                return PublicationReceipt(
-                    operation_id=intent.operation_id,
-                    run_id=run_id,
-                    kind=kind,
-                    target_key=target_key,
-                    state="published",
-                    remote_id=remote_id,
-                    intended_commit_sha=snapshot.head_sha,
-                    reconciled=True,
-                    reason="reconciled existing remote review",
-                )
-            if match_status == "ambiguous":
-                await self.store.update_state(intent.operation_id, "ambiguous", error_code="ambiguous_remote_match")
-                return PublicationReceipt(
-                    operation_id=intent.operation_id,
-                    run_id=run_id,
-                    kind=kind,
-                    target_key=target_key,
-                    state="ambiguous",
-                    intended_commit_sha=snapshot.head_sha,
-                    reason="ambiguous remote review matches; held for operator reconciliation",
-                )
-        elif kind == "reply" and hasattr(self.github_client, "list_review_comments"):
-            existing_comments = await self.github_client.list_review_comments(
-                owner, repo, snapshot.scope.pr_number, installation_token
-            )
-            if isinstance(existing_comments, list):
-                match_status, remote_id = find_matching_remote_reply(
-                    existing_comments,
-                    operation_id=intent.operation_id,
-                    in_reply_to=in_reply_to or 0,
-                    expected_bot_login=self.expected_bot_login,
-                )
-                if match_status == "matched":
-                    await self.store.update_state(intent.operation_id, "published", remote_id=remote_id)
-                    return PublicationReceipt(
-                        operation_id=intent.operation_id,
-                        run_id=run_id,
-                        kind=kind,
-                        target_key=target_key,
-                        state="published",
-                        remote_id=remote_id,
-                        intended_commit_sha=snapshot.head_sha,
-                        reconciled=True,
-                        reason="reconciled existing remote reply",
-                    )
-                if match_status == "ambiguous":
-                    await self.store.update_state(intent.operation_id, "ambiguous", error_code="ambiguous_remote_reply")
-                    return PublicationReceipt(
-                        operation_id=intent.operation_id,
-                        run_id=run_id,
-                        kind=kind,
-                        target_key=target_key,
-                        state="ambiguous",
-                        intended_commit_sha=snapshot.head_sha,
-                        reason="ambiguous remote reply matches; held for operator reconciliation",
-                    )
+        # Recheck lease, generation, mode, and open base/head after paginated lookup immediately before POST.
+        blocked_after = await self._verify_publish_preconditions(
+            intent=intent,
+            run_id=run_id,
+            kind=kind,
+            target_key=target_key,
+            owner=owner,
+            repo=repo,
+            snapshot=snapshot,
+            installation_token=installation_token,
+            publication_mode=publication_mode,
+            lease=lease,
+            emergency_off_check=emergency_off_check,
+        )
+        if blocked_after is not None:
+            return blocked_after
 
         await self.store.update_state(intent.operation_id, "publishing")
         try:
@@ -704,72 +771,56 @@ class Publisher:
                     operation_id=intent.operation_id,
                 )
                 remote_id_str = str(remote_id) if remote_id is not None else f"op:{intent.operation_id}"
+            elif is_issue_comment_reply:
+                body_with_marker = f"{operation_marker(intent.operation_id)}\n{reply_body or ''}"
+                reply_id = await self.github_client.post_issue_comment(
+                    owner,
+                    repo,
+                    snapshot.scope.pr_number,
+                    body_with_marker,
+                    installation_token,
+                )
+                remote_id_str = str(reply_id) if isinstance(reply_id, int) else f"issue-comment:{intent.operation_id}"
             else:
                 body_with_marker = f"{operation_marker(intent.operation_id)}\n{reply_body or ''}"
                 reply_id = await self.github_client.reply_to_review_comment(
                     owner,
                     repo,
                     snapshot.scope.pr_number,
-                    in_reply_to or 0,
+                    in_reply_to,
                     body_with_marker,
                     installation_token,
                 )
                 remote_id_str = str(reply_id) if isinstance(reply_id, int) else f"reply:{intent.operation_id}"
         except Exception as exc:
-            # Lost response reconciliation for review AND reply writes.
-            if kind == "review":
-                try:
-                    post_error_reviews = await self.github_client.list_reviews(
-                        owner, repo, snapshot.scope.pr_number, installation_token
-                    )
-                    match_status, found_id = find_matching_remote_review(
-                        post_error_reviews,
+            # Lost response reconciliation for review, issue-comment reply, and thread reply writes.
+            try:
+                match_status, found_id = await self._lookup_remote(
+                    kind=kind,
+                    target_key=target_key,
+                    operation_id=intent.operation_id,
+                    owner=owner,
+                    repo=repo,
+                    pr_number=snapshot.scope.pr_number,
+                    installation_token=installation_token,
+                    commit_id=snapshot.head_sha,
+                    in_reply_to=in_reply_to,
+                )
+                if match_status == "matched":
+                    await self.store.update_state(intent.operation_id, "published", remote_id=found_id)
+                    return PublicationReceipt(
                         operation_id=intent.operation_id,
-                        commit_id=snapshot.head_sha,
-                        expected_bot_login=self.expected_bot_login,
+                        run_id=run_id,
+                        kind=kind,
+                        target_key=target_key,
+                        state="published",
+                        remote_id=found_id,
+                        intended_commit_sha=snapshot.head_sha,
+                        reconciled=True,
+                        reason="reconciled remote operation after lost response",
                     )
-                    if match_status == "matched":
-                        await self.store.update_state(intent.operation_id, "published", remote_id=found_id)
-                        return PublicationReceipt(
-                            operation_id=intent.operation_id,
-                            run_id=run_id,
-                            kind=kind,
-                            target_key=target_key,
-                            state="published",
-                            remote_id=found_id,
-                            intended_commit_sha=snapshot.head_sha,
-                            reconciled=True,
-                            reason="reconciled remote review after lost response",
-                        )
-                except Exception:
-                    pass
-            elif kind == "reply" and hasattr(self.github_client, "list_review_comments"):
-                try:
-                    post_error_comments = await self.github_client.list_review_comments(
-                        owner, repo, snapshot.scope.pr_number, installation_token
-                    )
-                    if isinstance(post_error_comments, list):
-                        match_status, found_id = find_matching_remote_reply(
-                            post_error_comments,
-                            operation_id=intent.operation_id,
-                            in_reply_to=in_reply_to or 0,
-                            expected_bot_login=self.expected_bot_login,
-                        )
-                        if match_status == "matched":
-                            await self.store.update_state(intent.operation_id, "published", remote_id=found_id)
-                            return PublicationReceipt(
-                                operation_id=intent.operation_id,
-                                run_id=run_id,
-                                kind=kind,
-                                target_key=target_key,
-                                state="published",
-                                remote_id=found_id,
-                                intended_commit_sha=snapshot.head_sha,
-                                reconciled=True,
-                                reason="reconciled remote reply after lost response",
-                            )
-                except Exception:
-                    pass
+            except Exception:
+                pass
             await self.store.update_state(
                 intent.operation_id,
                 "ambiguous",

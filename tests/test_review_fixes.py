@@ -114,8 +114,9 @@ def _configure_fake_gh(gh: AsyncMock, settings: Settings, head_sha: str = "head-
     gh.get_optional_file_content = AsyncMock(return_value="def f():\n    return 1\n")
     gh.list_reviews = AsyncMock(return_value=[])
     gh.list_review_comments = AsyncMock(return_value=[])
+    gh.list_issue_comments = AsyncMock(return_value=[])
     gh.post_review = AsyncMock(return_value=101)
-    gh.post_issue_comment = AsyncMock()
+    gh.post_issue_comment = AsyncMock(return_value=303)
     gh.reply_to_review_comment = AsyncMock(return_value=202)
     snap = Snapshot(scope=Scope(installation_id=1, repository_id="owner/repo", pr_number=7), base_sha="base-1", merge_base_sha="base-1", head_sha=head_sha)
     change = GitHubChangedFile(filename="a.py", status="modified", additions=1, deletions=1, changes=2, patch="@@ -1 +1 @@\n-x = 1\n+x = 2\n")
@@ -494,6 +495,161 @@ class PR32ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(r1.run_id, r2.run_id)
         self.assertEqual(r1.run_id, r1_new_head.run_id)
         self.assertEqual(r1_new_head.status, "duplicate")
+
+    async def test_f3_staff_review_issue_reply_reconciles_paginated_and_respects_superseded_and_modes(self):
+        from unittest.mock import patch
+
+        from pr_review_agent.models import GitHubIssueComment
+
+        def _cmd_payload(comment_id: int = 55):
+            return {
+                "action": "created",
+                "comment": {
+                    "id": comment_id,
+                    "body": "/staff-review check auth",
+                    "author_association": "OWNER",
+                    "updated_at": "2026-12-26T12:00:00Z",
+                    "user": {"login": "owner", "type": "User"},
+                },
+                "issue": {"number": 7, "pull_request": {"url": "https://x", "merged_at": None}},
+                "repository": {"name": "repo", "owner": {"login": "owner"}},
+                "installation": {"id": 1},
+            }
+
+        with patch("pr_review_agent.jobs.compute_backoff_seconds", return_value=0.0):
+            # Case 1: Lost issue POST ack + failed immediate lookup, bot comment appears on retry;
+            # must produce 1 review and 1 issue reply with distinct operation IDs.
+            store = InMemoryJobStore(max_attempts=3)
+            ctx = AppContext(_settings(), job_store=store)
+            try:
+                _configure_fake_gh(ctx.github_client, ctx.settings)
+                saved_issues: list[GitHubIssueComment] = []
+                list_calls = 0
+
+                async def fake_list_issue(owner, repo, issue_number, token):
+                    nonlocal list_calls
+                    list_calls += 1
+                    if list_calls == 1:
+                        return []
+                    if list_calls == 2:
+                        raise TimeoutError("issue lookup down")
+                    return list(saved_issues)
+
+                async def fake_post_issue(owner, repo, issue_number, body, token):
+                    saved_issues.append(
+                        GitHubIssueComment(
+                            id=9001,
+                            body=body,
+                            user=GitHubAccount(login="pr-agent[bot]", type="Bot"),
+                        )
+                    )
+                    raise TimeoutError("lost issue comment ack")
+
+                ctx.github_client.list_issue_comments = AsyncMock(side_effect=fake_list_issue)
+                ctx.github_client.post_issue_comment = AsyncMock(side_effect=fake_post_issue)
+                ctx.llm_client.chat = AsyncMock(
+                    side_effect=[
+                        json.dumps({"assessment": "APPROVE", "summary": "Safe.", "issues": []}),
+                        "- clean",
+                        "Same answer",
+                        "Same answer",
+                    ]
+                )
+                handler = WebhookHandler(ctx)
+                resp = await handler.handle_webhook(_req("issue_comment", _cmd_payload(), "d-f3-1"))
+                run_id = json.loads(resp.body)["run_id"]
+                worker = ReviewWorker(ctx, worker_id="w1")
+                self.assertTrue(await worker.run_once())
+                self.assertEqual((await store.get_run(run_id)).state, "queued")
+                self.assertTrue(await worker.run_once())
+                self.assertEqual((await store.get_run(run_id)).state, "succeeded")
+                ctx.github_client.post_review.assert_awaited_once()
+                ctx.github_client.post_issue_comment.assert_awaited_once()
+                review_intent = await ctx.publication_store.get_by_target(run_id, "review", "summary")
+                reply_intent = await ctx.publication_store.get_by_target(run_id, "reply", "issue-comment:55")
+                self.assertIsNotNone(reply_intent)
+                self.assertEqual(reply_intent.remote_id, "9001")
+                self.assertNotEqual(review_intent.operation_id, reply_intent.operation_id)
+                ctx.github_client.list_review_comments.assert_not_awaited()
+            finally:
+                await ctx.close()
+
+            # Case 2: PR closes right before review publication -> superseded, zero reviews, zero issue replies.
+            store_closed = InMemoryJobStore(max_attempts=3)
+            ctx_closed = AppContext(_settings(), job_store=store_closed)
+            try:
+                _configure_fake_gh(ctx_closed.github_client, ctx_closed.settings)
+                open_pr = ctx_closed.github_client.get_pull_request.return_value
+                closed_pr = open_pr.model_copy(update={"state": "closed"})
+                ctx_closed.github_client.get_pull_request = AsyncMock(side_effect=[open_pr, open_pr, closed_pr])
+                ctx_closed.github_client.list_issue_comments = AsyncMock(return_value=[])
+                ctx_closed.llm_client.chat = AsyncMock(
+                    side_effect=[
+                        json.dumps({"assessment": "APPROVE", "summary": "Safe.", "issues": []}),
+                        "- clean",
+                    ]
+                )
+                resp = await WebhookHandler(ctx_closed).handle_webhook(_req("issue_comment", _cmd_payload(), "d-f3-closed"))
+                run_id = json.loads(resp.body)["run_id"]
+                await ReviewWorker(ctx_closed, worker_id="w1").run_once()
+                self.assertEqual((await store_closed.get_run(run_id)).state, "superseded")
+                ctx_closed.github_client.post_review.assert_not_awaited()
+                ctx_closed.github_client.post_issue_comment.assert_not_awaited()
+            finally:
+                await ctx_closed.close()
+
+            # Case 3: off / shadow modes produce zero writes and zero answer LLM calls.
+            for mode in ("off", "shadow"):
+                store_m = InMemoryJobStore(max_attempts=2)
+                ctx_m = AppContext(_settings(publication_mode=mode), job_store=store_m)
+                try:
+                    _configure_fake_gh(ctx_m.github_client, ctx_m.settings)
+                    ctx_m.github_client.list_issue_comments = AsyncMock(return_value=[])
+                    ctx_m.llm_client.chat = AsyncMock(
+                        side_effect=[
+                            json.dumps({"assessment": "APPROVE", "summary": "Safe.", "issues": []}),
+                            "- clean",
+                        ]
+                    )
+                    resp = await WebhookHandler(ctx_m).handle_webhook(_req("issue_comment", _cmd_payload(), f"d-f3-{mode}"))
+                    run_id = json.loads(resp.body)["run_id"]
+                    await ReviewWorker(ctx_m, worker_id="w1").run_once()
+                    self.assertEqual((await store_m.get_run(run_id)).state, "succeeded")
+                    ctx_m.github_client.post_review.assert_not_awaited()
+                    ctx_m.github_client.post_issue_comment.assert_not_awaited()
+                finally:
+                    await ctx_m.close()
+
+    async def test_f3_list_issue_comments_paginates_and_ignores_spoofed_or_multiple_markers(self):
+        from unittest.mock import MagicMock
+
+        from pr_review_agent.github import GitHubClient
+        from pr_review_agent.publication import find_matching_remote_issue_comment
+
+        gh = GitHubClient(_settings(), logging.getLogger("gh"))
+        try:
+            page1 = [
+                {"id": i, "body": f"c{i}", "user": {"login": "u", "type": "User"}}
+                for i in range(1, 101)
+            ]
+            page2 = [
+                {"id": 9001, "body": f"{operation_marker('op-abc')}\nhi", "user": {"login": "pr-agent[bot]", "type": "Bot"}}
+            ]
+            gh._installation_request = AsyncMock(side_effect=[MagicMock(json=lambda: page1), MagicMock(json=lambda: page2)])
+            comments = await gh.list_issue_comments("owner", "repo", 7, "tok")
+            self.assertEqual(len(comments), 101)
+            status, rid = find_matching_remote_issue_comment(comments, operation_id="op-abc")
+            self.assertEqual((status, rid), ("matched", "9001"))
+
+            # Non-bot user copying marker must be ignored.
+            spoofed = comments[:1] + [comments[-1].model_copy(update={"id": 999, "user": GitHubAccount(login="evil", type="User")})]
+            self.assertEqual(find_matching_remote_issue_comment(spoofed, operation_id="op-abc"), ("none", None))
+
+            # Multiple bot matches must be ambiguous.
+            dup = [comments[-1], comments[-1].model_copy(update={"id": 9002})]
+            self.assertEqual(find_matching_remote_issue_comment(dup, operation_id="op-abc"), ("ambiguous", None))
+        finally:
+            await gh.aclose()
 
     async def test_02_queued_staff_review_command_runs_review_and_reply(self):
         store = InMemoryJobStore()

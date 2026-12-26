@@ -20,6 +20,9 @@ dependencies = [
   "uvicorn[standard]>=0.35.0,<1.0.0",
 ]
 
+[project.optional-dependencies]
+evals = ["pydantic-evals>=2.0.0,<3.0.0"]
+
 [project.scripts]
 pr-review-agent = "pr_review_agent.main:run"
 

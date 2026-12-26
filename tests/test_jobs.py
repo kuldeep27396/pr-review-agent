@@ -198,6 +198,8 @@ class DurableJobsContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("PRIMARY KEY (installation_id, delivery_id)", sql)
         self.assertIn("CREATE TABLE IF NOT EXISTS review_runs", sql)
         self.assertIn("idx_review_runs_request_key", sql)
+        self.assertIn("pg_constraint", sql)
+        self.assertIn("fk_deliveries_run_id", sql)
 
 
 class PostgresJobStoreIntegrationTests(unittest.IsolatedAsyncioTestCase):
@@ -228,6 +230,42 @@ class PostgresJobStoreIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(lease)
         self.assertTrue(await self.store.finish(lease, RunResult(status="succeeded")))
         self.assertFalse(await self.store.finish(lease, RunResult(status="failed")))
+
+    async def test_reapply_migrations_preserves_jobs(self):
+        import uuid
+
+        key = f"reapply-{uuid.uuid4().hex}"
+        receipt = await self.store.accept(_event(delivery_id=key, head_sha=key))
+        try:
+            await self.store.apply_migrations()
+            duplicate = await self.store.accept(_event(delivery_id=key, head_sha=key))
+            self.assertEqual(duplicate.run_id, receipt.run_id)
+            self.assertEqual(duplicate.status, "duplicate")
+            async with self.store._pool.connection() as conn:
+                cur = await conn.execute(
+                    """
+                    SELECT COUNT(*) FROM pg_constraint
+                    WHERE conrelid = 'deliveries'::regclass
+                      AND conname = 'fk_deliveries_run_id'
+                      AND condeferrable AND condeferred AND convalidated
+                    """
+                )
+                self.assertEqual((await cur.fetchone())[0], 1)
+                # Invalid foreign key must fail at commit (deferred constraint).
+                with self.assertRaises(Exception):
+                    async with conn.transaction():
+                        await conn.execute(
+                            """
+                            INSERT INTO deliveries (installation_id, delivery_id, event_type, action, run_id)
+                            VALUES (999999, %s, 'pull_request', 'opened', %s)
+                            """,
+                            (f"bad-{key}", f"missing-run-{key}"),
+                        )
+        finally:
+            async with self.store._pool.connection() as conn:
+                async with conn.transaction():
+                    await conn.execute("DELETE FROM deliveries WHERE run_id = %s", (receipt.run_id,))
+                    await conn.execute("DELETE FROM review_runs WHERE run_id = %s", (receipt.run_id,))
 
 
 if __name__ == "__main__":

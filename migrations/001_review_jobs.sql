@@ -48,7 +48,22 @@ CREATE INDEX IF NOT EXISTS idx_review_runs_runnable
 CREATE INDEX IF NOT EXISTS idx_review_runs_scope_generation
     ON review_runs (installation_id, repository_id, pr_number, generation DESC);
 
-ALTER TABLE deliveries
-    ADD CONSTRAINT fk_deliveries_run_id
-    FOREIGN KEY (run_id) REFERENCES review_runs(run_id)
-    DEFERRABLE INITIALLY DEFERRED;
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'deliveries'::regclass
+      AND conname = 'fk_deliveries_run_id'
+      AND contype = 'f' AND confrelid = 'review_runs'::regclass
+      AND conkey = ARRAY[(SELECT attnum FROM pg_attribute
+                          WHERE attrelid = 'deliveries'::regclass AND attname = 'run_id')]
+      AND confkey = ARRAY[(SELECT attnum FROM pg_attribute
+                           WHERE attrelid = 'review_runs'::regclass AND attname = 'run_id')]
+      AND condeferrable AND condeferred AND convalidated
+  ) THEN
+    ALTER TABLE deliveries
+      ADD CONSTRAINT fk_deliveries_run_id
+      FOREIGN KEY (run_id) REFERENCES review_runs(run_id)
+      DEFERRABLE INITIALLY DEFERRED;
+  END IF;
+END $$;

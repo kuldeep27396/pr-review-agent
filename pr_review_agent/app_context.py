@@ -23,7 +23,19 @@ from pr_review_agent.models import (
     Scope,
 )
 from pr_review_agent.policy import resolve_policy
-from pr_review_agent.pr_review_graph import PRReviewGraphState, build_pr_review_graph
+from pr_review_agent.pr_review_graph import (
+    GraphRuntime,
+    PRReviewGraphState,
+    build_pr_review_graph,
+    initial_state_from_payload,
+)
+from pr_review_agent.publication import (
+    InMemoryPublicationStore,
+    InMemoryTaskResultStore,
+    PublicationStore,
+    Publisher,
+    TaskResultStore,
+)
 from pr_review_agent.review import ReviewService
 
 
@@ -33,6 +45,9 @@ class AppContext:
         settings: Settings | None = None,
         *,
         job_store: JobStore | None = None,
+        publication_store: PublicationStore | None = None,
+        task_store: TaskResultStore | None = None,
+        checkpointer: Any = None,
     ) -> None:
         self.settings = settings or get_settings()
         self.logger = configure_logging(self.settings.log_level, self.settings.log_format)
@@ -48,11 +63,26 @@ class AppContext:
             )
         else:
             self.job_store = InMemoryJobStore(max_attempts=self.settings.worker_max_attempts)
+        self.publication_store: PublicationStore = publication_store or InMemoryPublicationStore()
+        self.task_store: TaskResultStore = task_store or InMemoryTaskResultStore()
+        self.publisher = Publisher(
+            self.github_client,
+            self.publication_store,
+            self.logger,
+            job_store=self.job_store if self.durable_queue_enabled else None,
+        )
+        self.graph_runtime = GraphRuntime()
         self.pr_review_graph = build_pr_review_graph(
             self.settings,
             self.github_client,
             self.llm_client,
             self.logger,
+            checkpointer=checkpointer,
+            task_store=self.task_store,
+            publication_store=self.publication_store,
+            publisher=self.publisher,
+            runtime=self.graph_runtime,
+            job_store=self.job_store if self.durable_queue_enabled else None,
         )
 
     async def close(self) -> None:
@@ -75,14 +105,44 @@ class AppContext:
         if not raw_payload:
             return RunResult(status="failed", error_code="missing_payload_ref")
         payload = PullRequestWebhookPayload.model_validate(raw_payload)
-        await self.pr_review_graph.ainvoke(
-            PRReviewGraphState(
-                payload=payload,
-                delivery_id=lease.run_id,
-                force_full_review=(lease.trigger_type == "rerun"),
-            )
+        state = initial_state_from_payload(
+            payload,
+            lease.run_id,
+            run_id=lease.run_id,
+            force_full_review=(lease.trigger_type == "rerun"),
         )
+        self.graph_runtime.leases[lease.run_id] = lease
+        try:
+            await self.pr_review_graph.ainvoke(
+                state,
+                config={"configurable": {"thread_id": lease.run_id}},
+            )
+        finally:
+            self.graph_runtime.clear_run(lease.run_id)
         return RunResult(status="succeeded")
+
+    async def resume(self, run_id: str) -> RunResult:
+        rec = await self.job_store.get_run(run_id)
+        if rec is None:
+            return RunResult(status="failed", error_code="run_not_found")
+        raw_payload = rec.payload_ref.get("pr_payload")
+        if not raw_payload:
+            return RunResult(status="failed", error_code="missing_payload_ref")
+        payload = PullRequestWebhookPayload.model_validate(raw_payload)
+        state = initial_state_from_payload(
+            payload,
+            run_id,
+            run_id=run_id,
+            force_full_review=(rec.trigger_type == "rerun"),
+        )
+        try:
+            await self.pr_review_graph.ainvoke(
+                state,
+                config={"configurable": {"thread_id": run_id}},
+            )
+            return RunResult(status="succeeded")
+        finally:
+            self.graph_runtime.clear_run(run_id)
 
     async def execute_answer_lease(self, lease: Lease) -> RunResult:
         raw_payload = lease.payload_ref.get("comment_payload")

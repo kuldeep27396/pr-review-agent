@@ -33,7 +33,11 @@ from pr_review_agent.models import (
     Scope,
     Snapshot,
 )
-from pr_review_agent.pr_review_graph import PRReviewGraphState, build_pr_review_graph
+from pr_review_agent.pr_review_graph import (
+    PRReviewGraphState,
+    build_pr_review_graph,
+    initial_state_from_payload,
+)
 from pr_review_agent.webhook_handler import WebhookHandler
 
 CASES_DIR = Path(__file__).resolve().parent / "cases"
@@ -206,6 +210,9 @@ class FixtureGitHubClient:
         ]
         return manifest, files
 
+    async def list_reviews(self, owner: str, repo: str, pr_number: int, token: str):
+        return []
+
     async def post_review(
         self,
         owner: str,
@@ -214,8 +221,11 @@ class FixtureGitHubClient:
         review: ReviewOutput,
         token: str,
         commit_id: str,
-    ) -> None:
+        *,
+        operation_id: str | None = None,
+    ) -> int | None:
         self.published.append((commit_id, review))
+        return len(self.published)
 
 
 def _build_sha() -> str:
@@ -380,8 +390,9 @@ async def replay_async(case: ReviewCase, engine: str = "legacy") -> RecordedRevi
                 "installation": {"id": 1},
             }
         )
-        state = await graph.ainvoke(PRReviewGraphState(payload=payload, delivery_id=f"eval-{case.id}"))
-        review: ReviewOutput | None = state.get("review") if isinstance(state, dict) else state.review
+        run_id = f"eval-{case.id}"
+        state = await graph.ainvoke(initial_state_from_payload(payload, run_id, run_id=run_id))
+        review: ReviewOutput | None = graph.runtime.reviews.get(run_id)
         policy_version = (state.get("policy_version") if isinstance(state, dict) else state.policy_version) or ""
         findings = [
             {

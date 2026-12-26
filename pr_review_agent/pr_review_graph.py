@@ -16,29 +16,99 @@ from pr_review_agent.models import (
     PullRequestWebhookPayload,
     ReviewOutput,
     Scope,
+    Snapshot,
 )
-from pr_review_agent.policy import resolve_policy
+from pr_review_agent.policy import CoverageStatus, Decision, GitHubReviewEvent, Recommendation, resolve_policy
+from pr_review_agent.publication import (
+    InMemoryPublicationStore,
+    InMemoryTaskResultStore,
+    PublicationReceipt,
+    PublicationStore,
+    Publisher,
+    StoredTaskResult,
+    TaskResultStore,
+)
 from pr_review_agent.review import ReviewService
 
 
 class PRReviewGraphState(AppBaseModel):
-    payload: PullRequestWebhookPayload
-    delivery_id: str
-    force_full_review: bool = False
+    """Checkpoint-safe workflow state: IDs, immutable revisions, task IDs, and decision metadata only."""
+
+    run_id: str = ""
+    delivery_id: str = ""
     owner: str = ""
     repo: str = ""
+    repository_id: str = ""
     pr_number: int = 0
     installation_id: int = 0
-    installation_token: str | None = None
-    pr_context: PullRequestContext | None = None
-    effective_settings: Settings | None = None
+    base_sha: str = ""
+    merge_base_sha: str = ""
+    head_sha: str = ""
+    force_full_review: bool = False
     policy_version: str = ""
-    include_paths: set[str] | None = None
-    manifest: ReviewManifest | None = None
-    files: list[ChangedFile] = Field(default_factory=list)
-    review: ReviewOutput | None = None
+    manifest_ref: str = ""
+    task_ids: list[str] = Field(default_factory=list)
+    completed_task_ids: list[str] = Field(default_factory=list)
+    failed_task_ids: list[str] = Field(default_factory=list)
+    include_paths: list[str] | None = None
+    coverage: CoverageStatus = "none"
+    recommendation: Recommendation = "incomplete"
+    github_event: GitHubReviewEvent | None = None
+    decision_reasons: list[str] = Field(default_factory=list)
+    publication_intent_id: str = ""
     skip_processing: bool = False
     skip_reason: str = ""
+
+
+class GraphRuntime:
+    """In-process ephemeral store for credentials, source contents, and services outside graph checkpoints."""
+
+    def __init__(self) -> None:
+        self.tokens: dict[str, str] = {}
+        self.pr_contexts: dict[str, PullRequestContext] = {}
+        self.effective_settings: dict[str, Settings] = {}
+        self.manifests: dict[str, ReviewManifest] = {}
+        self.files: dict[str, list[ChangedFile]] = {}
+        self.reviews: dict[str, ReviewOutput] = {}
+        self.receipts: dict[str, PublicationReceipt] = {}
+        self.leases: dict[str, Any] = {}
+
+    def clear_run(self, run_id: str) -> None:
+        for bucket in (
+            self.tokens,
+            self.pr_contexts,
+            self.effective_settings,
+            self.manifests,
+            self.files,
+            self.reviews,
+            self.receipts,
+            self.leases,
+        ):
+            bucket.pop(run_id, None)
+
+
+def initial_state_from_payload(
+    payload: PullRequestWebhookPayload,
+    delivery_id: str,
+    *,
+    run_id: str | None = None,
+    force_full_review: bool = False,
+) -> PRReviewGraphState:
+    owner = payload.repository.owner.login
+    repo = payload.repository.name
+    effective_run_id = run_id or delivery_id
+    return PRReviewGraphState(
+        run_id=effective_run_id,
+        delivery_id=delivery_id,
+        owner=owner,
+        repo=repo,
+        repository_id=f"{owner}/{repo}",
+        pr_number=payload.pull_request.number,
+        installation_id=payload.installation.id,
+        base_sha=payload.pull_request.base.sha if payload.pull_request.base else "",
+        head_sha=payload.pull_request.head.sha,
+        force_full_review=force_full_review,
+    )
 
 
 def route_after_rule_evaluation(state: PRReviewGraphState) -> Literal["determine_incremental_scope", END]:
@@ -56,19 +126,13 @@ def route_after_incremental_scope(state: PRReviewGraphState) -> Literal["fetch_r
 def route_after_file_fetch(state: PRReviewGraphState) -> Literal["generate_review", END]:
     if state.skip_processing:
         return END
-    has_gaps = state.manifest is not None and (
-        bool(state.manifest.deferred_paths())
-        or bool(state.manifest.missing_patch_paths())
-        or not state.manifest.snapshot_consistent
-        or state.manifest.api_truncated
-    )
-    if not state.files and not has_gaps:
+    if not state.task_ids and not state.manifest_ref:
         return END
     return "generate_review"
 
 
 def route_after_review_generation(state: PRReviewGraphState) -> Literal["post_review", END]:
-    if state.skip_processing or state.review is None:
+    if state.skip_processing or state.github_event is None:
         return END
     return "post_review"
 
@@ -78,44 +142,70 @@ def build_pr_review_graph(
     github_client: GitHubClient,
     llm_client: LLMClient,
     logger: Any,
+    *,
+    checkpointer: Any = None,
+    task_store: TaskResultStore | None = None,
+    publication_store: PublicationStore | None = None,
+    publisher: Publisher | None = None,
+    runtime: GraphRuntime | None = None,
+    job_store: Any = None,
 ):
+    rt = runtime or GraphRuntime()
+    tasks = task_store or InMemoryTaskResultStore()
+    pub_store = publication_store or InMemoryPublicationStore()
+    pub = publisher or Publisher(github_client, pub_store, logger, job_store=job_store)
+
+    def _run_key(state: PRReviewGraphState) -> str:
+        return state.run_id or state.delivery_id or f"{state.owner}/{state.repo}#{state.pr_number}"
+
     async def initialize_context(state: PRReviewGraphState) -> dict[str, Any]:
+        run_id = _run_key(state)
         return {
-            "owner": state.payload.repository.owner.login,
-            "repo": state.payload.repository.name,
-            "pr_number": state.payload.pull_request.number,
-            "installation_id": state.payload.installation.id,
+            "run_id": run_id,
+            "repository_id": state.repository_id or f"{state.owner}/{state.repo}",
         }
 
     async def fetch_installation_token(state: PRReviewGraphState) -> dict[str, Any]:
+        run_id = _run_key(state)
         token = await github_client.get_installation_token(state.installation_id)
-        return {"installation_token": token}
+        rt.tokens[run_id] = token
+        return {}
 
     async def fetch_pull_request_context(state: PRReviewGraphState) -> dict[str, Any]:
+        run_id = _run_key(state)
+        token = rt.tokens[run_id]
         pr_context = await github_client.get_pull_request(
             state.owner,
             state.repo,
             state.pr_number,
-            state.installation_token,
+            token,
         )
-        return {"pr_context": pr_context}
+        rt.pr_contexts[run_id] = pr_context
+        return {
+            "base_sha": pr_context.base_sha or state.base_sha,
+            "merge_base_sha": pr_context.merge_base_sha or pr_context.base_sha or state.base_sha,
+            "head_sha": pr_context.head_sha or state.head_sha,
+        }
 
     async def resolve_effective_settings(state: PRReviewGraphState) -> dict[str, Any]:
+        run_id = _run_key(state)
+        token = rt.tokens[run_id]
+        pr_context = rt.pr_contexts[run_id]
         # Load repository rules exclusively from the trusted base revision, never head_sha.
-        trusted_base_sha = state.pr_context.merge_base_sha or state.pr_context.base_sha
+        trusted_base_sha = pr_context.merge_base_sha or pr_context.base_sha
         repo_config_text = None
         if trusted_base_sha:
             repo_config_text = await github_client.get_repo_config_text(
                 state.owner,
                 state.repo,
                 trusted_base_sha,
-                state.installation_token,
+                token,
             )
         command_options = {"enable_incremental_reviews": False} if state.force_full_review else None
         policy = resolve_policy(
             Scope(
                 installation_id=state.installation_id,
-                repository_id=f"{state.owner}/{state.repo}",
+                repository_id=state.repository_id or f"{state.owner}/{state.repo}",
                 pr_number=state.pr_number,
             ),
             base_sha=trusted_base_sha,
@@ -130,14 +220,14 @@ def build_pr_review_graph(
                 state.repo,
                 trusted_base_sha,
             )
-        return {
-            "effective_settings": policy.settings,
-            "policy_version": policy.policy_version,
-        }
+        rt.effective_settings[run_id] = policy.settings
+        return {"policy_version": policy.policy_version}
 
     async def apply_pr_rules(state: PRReviewGraphState) -> dict[str, Any]:
-        pr_text = f"{state.pr_context.title}\n{state.pr_context.body}"
-        effective_settings = state.effective_settings
+        run_id = _run_key(state)
+        pr_context = rt.pr_contexts[run_id]
+        effective_settings = rt.effective_settings[run_id]
+        pr_text = f"{pr_context.title}\n{pr_context.body}"
 
         if effective_settings.should_ignore_pr(pr_text):
             logger.info(
@@ -149,21 +239,24 @@ def build_pr_review_graph(
             return {"skip_processing": True, "skip_reason": "ignored by keyword"}
 
         if effective_settings.is_summary_only(pr_text):
-            effective_settings = effective_settings.with_overrides({"max_comments_per_review": 0})
-
-        return {"effective_settings": effective_settings}
+            rt.effective_settings[run_id] = effective_settings.with_overrides({"max_comments_per_review": 0})
+        return {}
 
     async def determine_incremental_scope(state: PRReviewGraphState) -> dict[str, Any]:
-        if not state.effective_settings.enable_incremental_reviews:
+        run_id = _run_key(state)
+        effective_settings = rt.effective_settings[run_id]
+        if not effective_settings.enable_incremental_reviews:
             return {}
 
+        token = rt.tokens[run_id]
+        pr_context = rt.pr_contexts[run_id]
         latest_commit = await github_client.get_latest_agent_review_commit(
             state.owner,
             state.repo,
             state.pr_number,
-            state.installation_token,
+            token,
         )
-        if latest_commit == state.pr_context.head_sha:
+        if latest_commit == pr_context.head_sha:
             logger.info(
                 "Skipping duplicate reviewed commit owner=%s repo=%s pr=%s",
                 state.owner,
@@ -180,10 +273,10 @@ def build_pr_review_graph(
                 state.owner,
                 state.repo,
                 latest_commit,
-                state.pr_context.head_sha,
-                state.installation_token,
+                pr_context.head_sha,
+                token,
             )
-            return {"include_paths": include_paths}
+            return {"include_paths": sorted(include_paths)}
         except Exception:
             logger.exception(
                 "Incremental compare failed; falling back to full PR review owner=%s repo=%s pr=%s",
@@ -194,16 +287,23 @@ def build_pr_review_graph(
             return {"include_paths": None}
 
     async def fetch_reviewable_files(state: PRReviewGraphState) -> dict[str, Any]:
+        run_id = _run_key(state)
+        token = rt.tokens[run_id]
+        pr_context = rt.pr_contexts[run_id]
+        effective_settings = rt.effective_settings[run_id]
+        include_set = set(state.include_paths) if state.include_paths is not None else None
         manifest, files = await github_client.get_review_manifest(
             state.owner,
             state.repo,
-            state.pr_context,
-            state.installation_token,
-            review_settings=state.effective_settings,
-            include_paths=state.include_paths,
+            pr_context,
+            token,
+            review_settings=effective_settings,
+            include_paths=include_set,
             installation_id=state.installation_id,
-            repository_id=f"{state.owner}/{state.repo}",
+            repository_id=state.repository_id or f"{state.owner}/{state.repo}",
         )
+        rt.manifests[run_id] = manifest
+        rt.files[run_id] = files
         has_gaps = (
             bool(manifest.deferred_paths())
             or bool(manifest.missing_patch_paths())
@@ -212,20 +312,62 @@ def build_pr_review_graph(
         )
         if not files and not has_gaps:
             logger.info("No reviewable files found for %s/%s#%s", state.owner, state.repo, state.pr_number)
-            return {"files": [], "manifest": manifest, "skip_processing": True, "skip_reason": "no reviewable files"}
-        return {"files": files, "manifest": manifest}
+            return {"manifest_ref": "", "task_ids": [], "skip_processing": True, "skip_reason": "no reviewable files"}
+        task_ids = [f"file:{f.path}" for f in files]
+        manifest_ref = f"manifest:{run_id}:{pr_context.head_sha}"
+        return {"manifest_ref": manifest_ref, "task_ids": task_ids}
 
     async def generate_review(state: PRReviewGraphState) -> dict[str, Any]:
-        review_service = ReviewService(state.effective_settings, llm_client, logger)
+        run_id = _run_key(state)
+        effective_settings = rt.effective_settings[run_id]
+        pr_context = rt.pr_contexts[run_id]
+        manifest = rt.manifests.get(run_id)
+        files = rt.files.get(run_id, [])
+
+        # Resume awareness: load already completed task results for this run_id.
+        prior_results = await tasks.get_all(run_id)
+        review_service = ReviewService(effective_settings, llm_client, logger)
+        pending_files = [f for f in files if f"file:{f.path}" not in prior_results or prior_results[f"file:{f.path}"].status != "completed"]
+
         review = await review_service.review_pull_request(
-            state.files,
-            state.pr_context,
-            manifest=state.manifest,
+            pending_files if pending_files or not files else [],
+            pr_context,
+            manifest=manifest,
         )
         if review is None:
             logger.info("No review generated for %s/%s#%s", state.owner, state.repo, state.pr_number)
             return {"skip_processing": True, "skip_reason": "no review generated"}
 
+        completed_ids: list[str] = []
+        failed_ids: list[str] = []
+        for analysis in review.analyses:
+            tid = f"file:{analysis.path}"
+            if analysis.errored:
+                status: Literal["completed", "failed", "skipped"] = "failed"
+                failed_ids.append(tid)
+            elif analysis.skipped:
+                status = "skipped"
+            else:
+                status = "completed"
+                completed_ids.append(tid)
+            await tasks.put(
+                StoredTaskResult(
+                    run_id=run_id,
+                    task_id=tid,
+                    status=status,
+                    result_summary={
+                        "assessment": analysis.assessment,
+                        "issue_count": len(analysis.issues),
+                        "error_reason": analysis.error_reason,
+                    },
+                )
+            )
+        # Preserve prior completed tasks on resume.
+        for tid, prior in prior_results.items():
+            if prior.status == "completed" and tid not in completed_ids:
+                completed_ids.append(tid)
+
+        rt.reviews[run_id] = review
         if review.event is None:
             logger.info(
                 "Review publication suppressed owner=%s repo=%s pr=%s recommendation=%s coverage=%s",
@@ -235,30 +377,71 @@ def build_pr_review_graph(
                 review.recommendation,
                 review.coverage,
             )
-            return {"review": review, "skip_processing": True, "skip_reason": "; ".join(review.reasons) or "suppressed"}
+            return {
+                "completed_task_ids": completed_ids,
+                "failed_task_ids": failed_ids,
+                "coverage": review.coverage,
+                "recommendation": review.recommendation,
+                "github_event": None,
+                "decision_reasons": review.reasons,
+                "skip_processing": True,
+                "skip_reason": "; ".join(review.reasons) or "suppressed",
+            }
 
-        return {"review": review}
+        return {
+            "completed_task_ids": completed_ids,
+            "failed_task_ids": failed_ids,
+            "coverage": review.coverage,
+            "recommendation": review.recommendation,
+            "github_event": review.event,
+            "decision_reasons": review.reasons,
+        }
 
     async def post_review(state: PRReviewGraphState) -> dict[str, Any]:
-        if state.review is None or state.review.event is None:
+        run_id = _run_key(state)
+        review = rt.reviews.get(run_id)
+        if review is None or state.github_event is None:
             return {}
-        await github_client.post_review(
-            state.owner,
-            state.repo,
-            state.pr_number,
-            state.review,
-            state.installation_token,
-            state.pr_context.head_sha,
+        token = rt.tokens[run_id]
+        pr_context = rt.pr_contexts[run_id]
+        effective_settings = rt.effective_settings[run_id]
+        snapshot = Snapshot(
+            scope=Scope(
+                installation_id=state.installation_id,
+                repository_id=state.repository_id or f"{state.owner}/{state.repo}",
+                pr_number=state.pr_number,
+            ),
+            base_sha=pr_context.base_sha or state.base_sha,
+            merge_base_sha=pr_context.merge_base_sha or pr_context.base_sha or state.base_sha,
+            head_sha=pr_context.head_sha or state.head_sha,
         )
+        decision = Decision(
+            coverage=state.coverage,
+            recommendation=state.recommendation,
+            github_event=state.github_event,
+            reasons=state.decision_reasons,
+        )
+        receipt = await pub.publish(
+            run_id,
+            decision,
+            review=review,
+            owner=state.owner,
+            repo=state.repo,
+            snapshot=snapshot,
+            installation_token=token,
+            publication_mode=effective_settings.publication_mode,
+            lease=rt.leases.get(run_id),
+        )
+        rt.receipts[run_id] = receipt
         logger.info(
-            "Posted review owner=%s repo=%s pr=%s event=%s inline_comments=%s",
+            "Publication intent finished owner=%s repo=%s pr=%s op=%s state=%s",
             state.owner,
             state.repo,
             state.pr_number,
-            state.review.event,
-            len(state.review.comments),
+            receipt.operation_id,
+            receipt.state,
         )
-        return {}
+        return {"publication_intent_id": receipt.operation_id}
 
     builder = StateGraph(PRReviewGraphState)
     builder.add_node("initialize_context", initialize_context)
@@ -282,4 +465,9 @@ def build_pr_review_graph(
     builder.add_conditional_edges("generate_review", route_after_review_generation)
     builder.add_edge("post_review", END)
 
-    return builder.compile()
+    compiled = builder.compile(checkpointer=checkpointer)
+    compiled.runtime = rt  # type: ignore[attr-defined]
+    compiled.task_store = tasks  # type: ignore[attr-defined]
+    compiled.publication_store = pub_store  # type: ignore[attr-defined]
+    compiled.publisher = pub  # type: ignore[attr-defined]
+    return compiled

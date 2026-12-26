@@ -412,21 +412,15 @@ ignore_keywords = ["@agent ignore"]
         self.assertEqual(payload.action, "edited")
 
     def test_langgraph_route_helpers(self) -> None:
-        payload = PullRequestWebhookPayload.model_validate(
-            {
-                "action": "opened",
-                "pull_request": {
-                    "number": 7,
-                    "title": "Test",
-                    "body": "Body",
-                    "html_url": "https://example.com/pr/7",
-                    "head": {"sha": "abc123", "ref": "feature"},
-                },
-                "repository": {"name": "repo", "owner": {"login": "owner"}},
-                "installation": {"id": 99},
-            }
+        state = PRReviewGraphState(
+            run_id="run-1",
+            delivery_id="delivery-1",
+            owner="owner",
+            repo="repo",
+            pr_number=7,
+            installation_id=99,
+            head_sha="abc123",
         )
-        state = PRReviewGraphState(payload=payload, delivery_id="delivery-1")
         self.assertEqual(route_after_rule_evaluation(state), "determine_incremental_scope")
         self.assertEqual(route_after_incremental_scope(state), "fetch_reviewable_files")
         self.assertEqual(route_after_file_fetch(state), "__end__")

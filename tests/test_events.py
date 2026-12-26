@@ -23,7 +23,11 @@ from pr_review_agent.models import (
 )
 from pr_review_agent.diff import build_manifest
 from pr_review_agent.policy import resolve_policy
-from pr_review_agent.pr_review_graph import PRReviewGraphState, build_pr_review_graph
+from pr_review_agent.pr_review_graph import (
+    PRReviewGraphState,
+    build_pr_review_graph,
+    initial_state_from_payload,
+)
 from pr_review_agent.webhook_handler import WebhookHandler, route_event
 
 
@@ -249,7 +253,7 @@ class EventsAndConfigTests(unittest.IsolatedAsyncioTestCase):
                 "installation": {"id": 1},
             }
         )
-        await graph.ainvoke(PRReviewGraphState(payload=payload, delivery_id="d"))
+        await graph.ainvoke(initial_state_from_payload(payload, "d"))
         gh.get_repo_config_text.assert_awaited_once_with("o", "r", "trusted-base", "tok")
 
     async def test_r08_graph_failure_returns_non_success_http_status(self):

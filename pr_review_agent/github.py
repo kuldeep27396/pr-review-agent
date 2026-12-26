@@ -445,13 +445,23 @@ class GitHubClient:
         pr_number: int,
         installation_token: str,
     ) -> list[GitHubReviewRecord]:
-        response = await self._installation_request(
-            "GET",
-            f"/repos/{owner}/{repo}/pulls/{pr_number}/reviews",
-            installation_token,
-            params={"per_page": 100},
-        )
-        return [GitHubReviewRecord.model_validate(item) for item in response.json()]
+        reviews: list[GitHubReviewRecord] = []
+        page = 1
+        while True:
+            response = await self._installation_request(
+                "GET",
+                f"/repos/{owner}/{repo}/pulls/{pr_number}/reviews",
+                installation_token,
+                params={"per_page": 100, "page": page},
+            )
+            batch = [GitHubReviewRecord.model_validate(item) for item in response.json()]
+            if not batch:
+                break
+            reviews.extend(batch)
+            if len(batch) < 100:
+                break
+            page += 1
+        return reviews
 
     async def get_latest_agent_review_commit(
         self,
@@ -491,7 +501,9 @@ class GitHubClient:
         review: ReviewOutput,
         installation_token: str,
         commit_id: str,
-    ) -> None:
+        *,
+        operation_id: str | None = None,
+    ) -> int | None:
         effective_event = enforce_publication_mode(
             review.event,
             self.settings.publication_mode,
@@ -504,10 +516,11 @@ class GitHubClient:
                 pr_number,
                 self.settings.publication_mode,
             )
-            return
+            return None
+        op_marker = f"\n<!-- pr-review-agent:op={operation_id} -->" if operation_id else ""
         payload: dict[str, Any] = {
             "event": effective_event,
-            "body": f"{self.review_marker}\n{review.body}",
+            "body": f"{self.review_marker}{op_marker}\n{review.body}",
             "commit_id": commit_id,
         }
         if review.comments:
@@ -519,12 +532,19 @@ class GitHubClient:
                 }
                 for comment in review.comments
             ]
-        await self._installation_request(
+        response = await self._installation_request(
             "POST",
             f"/repos/{owner}/{repo}/pulls/{pr_number}/reviews",
             installation_token,
             json=payload,
         )
+        try:
+            data = response.json()
+            if isinstance(data, dict) and data.get("id") is not None:
+                return int(data["id"])
+        except Exception:
+            pass
+        return None
 
     async def reply_to_review_comment(
         self,

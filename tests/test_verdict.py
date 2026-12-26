@@ -14,7 +14,11 @@ from pr_review_agent.models import (
     Scope,
     Snapshot,
 )
-from pr_review_agent.pr_review_graph import PRReviewGraphState, build_pr_review_graph
+from pr_review_agent.pr_review_graph import (
+    PRReviewGraphState,
+    build_pr_review_graph,
+    initial_state_from_payload,
+)
 from pr_review_agent.review import ReviewService
 
 
@@ -260,13 +264,14 @@ class VerdictTests(unittest.IsolatedAsyncioTestCase):
             settings,
         )
         gh.get_review_manifest.return_value = (manifest, [_file()])
-        gh.post_review = AsyncMock()
+        gh.list_reviews = AsyncMock(return_value=[])
+        gh.post_review = AsyncMock(return_value=101)
 
         model = AsyncMock()
         model.chat.side_effect = TimeoutError("boom")
 
         graph = build_pr_review_graph(settings, gh, model, logging.getLogger("graph-test"))
-        await graph.ainvoke(PRReviewGraphState(payload=_payload(), delivery_id="d1"))
+        await graph.ainvoke(initial_state_from_payload(_payload(), "d1"))
 
         gh.post_review.assert_awaited_once()
         posted = gh.post_review.await_args.args[3]
@@ -300,7 +305,7 @@ class VerdictTests(unittest.IsolatedAsyncioTestCase):
                 "- clean",
             ]
             graph = build_pr_review_graph(settings, gh, model, logging.getLogger("graph-test"))
-            await graph.ainvoke(PRReviewGraphState(payload=_payload(), delivery_id="d2"))
+            await graph.ainvoke(initial_state_from_payload(_payload(), "d2"))
             gh.post_review.assert_not_awaited()
 
     async def test_github_client_post_review_enforces_advisory_mode(self):

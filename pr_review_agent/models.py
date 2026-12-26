@@ -309,8 +309,15 @@ class GitHubChangedFile(AppBaseModel):
 
 
 class GitHubReviewRecord(AppBaseModel):
+    id: int | None = None
     body: str = ""
     commit_id: str | None = None
+    user: GitHubAccount | None = None
+
+    @field_validator("body", mode="before")
+    @classmethod
+    def _normalize_nullable_body(cls, value: Any) -> str:
+        return "" if value is None else str(value)
 
 
 class GitHubCompareFile(AppBaseModel):

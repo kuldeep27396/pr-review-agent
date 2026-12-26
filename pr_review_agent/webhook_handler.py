@@ -18,7 +18,7 @@ from pr_review_agent.models import (
     ReviewCommentWebhookPayload,
     ReviewOutput,
 )
-from pr_review_agent.pr_review_graph import PRReviewGraphState
+from pr_review_agent.pr_review_graph import PRReviewGraphState, initial_state_from_payload
 
 ValidatedEvent = PullRequestWebhookPayload | ReviewCommentWebhookPayload | IssueCommentWebhookPayload
 
@@ -258,12 +258,15 @@ class WebhookHandler:
         pr_number = payload.pull_request.number
 
         try:
+            state = initial_state_from_payload(
+                payload,
+                delivery_id,
+                run_id=delivery_id,
+                force_full_review=force_full_review,
+            )
             await self.context.pr_review_graph.ainvoke(
-                PRReviewGraphState(
-                    payload=payload,
-                    delivery_id=delivery_id,
-                    force_full_review=force_full_review,
-                )
+                state,
+                config={"configurable": {"thread_id": delivery_id}},
             )
             return True
         except Exception:
@@ -405,21 +408,20 @@ class WebhookHandler:
                     "installation": payload.installation.model_dump(),
                 }
             )
-            graph_result = await self.context.pr_review_graph.ainvoke(
-                PRReviewGraphState(
-                    payload=synthetic_pr_payload,
-                    delivery_id=delivery_id,
-                    force_full_review=True,
-                )
+            state = initial_state_from_payload(
+                synthetic_pr_payload,
+                delivery_id,
+                run_id=delivery_id,
+                force_full_review=True,
             )
-            review: ReviewOutput | None = (
-                graph_result.get("review") if isinstance(graph_result, dict) else getattr(graph_result, "review", None)
+            await self.context.pr_review_graph.ainvoke(
+                state,
+                config={"configurable": {"thread_id": delivery_id}},
             )
+            review: ReviewOutput | None = self.context.graph_runtime.reviews.get(delivery_id)
             effective_settings = (
-                graph_result.get("effective_settings")
-                if isinstance(graph_result, dict)
-                else getattr(graph_result, "effective_settings", None)
-            ) or self.context.settings
+                self.context.graph_runtime.effective_settings.get(delivery_id) or self.context.settings
+            )
             review_service = self.context.create_review_service(effective_settings)
             reply = await review_service.answer_pull_request_comment(command_text, pr_context, review)
             if effective_settings.publication_mode not in ("off", "shadow"):

@@ -365,7 +365,7 @@ def find_matching_remote_reply(
             continue
         if expected_bot_login and comment.user.login.lower() != expected_bot_login.lower():
             continue
-        if comment.in_reply_to_id is not None and comment.in_reply_to_id != in_reply_to:
+        if comment.in_reply_to_id != in_reply_to:
             continue
         matches.append(comment)
 
@@ -391,6 +391,41 @@ class Publisher:
         self.logger = logger
         self.expected_bot_login = expected_bot_login
         self.job_store = job_store
+
+    async def _lookup_remote(
+        self,
+        *,
+        kind: PublicationKind,
+        operation_id: str,
+        owner: str,
+        repo: str,
+        pr_number: int,
+        installation_token: str,
+        commit_id: str,
+        in_reply_to: int | None,
+    ) -> tuple[Literal["none", "matched", "ambiguous"], str | None]:
+        if kind == "review":
+            existing_reviews = await self.github_client.list_reviews(
+                owner, repo, pr_number, installation_token
+            )
+            return find_matching_remote_review(
+                existing_reviews,
+                operation_id=operation_id,
+                commit_id=commit_id,
+                expected_bot_login=self.expected_bot_login,
+            )
+        if kind == "reply" and hasattr(self.github_client, "list_review_comments"):
+            existing_comments = await self.github_client.list_review_comments(
+                owner, repo, pr_number, installation_token
+            )
+            if isinstance(existing_comments, list):
+                return find_matching_remote_reply(
+                    existing_comments,
+                    operation_id=operation_id,
+                    in_reply_to=in_reply_to or 0,
+                    expected_bot_login=self.expected_bot_login,
+                )
+        return "none", None
 
     async def publish(
         self,
@@ -463,6 +498,49 @@ class Publisher:
                 intended_commit_sha=intent.intended_commit_sha,
                 reconciled=True,
                 reason="already published",
+            )
+
+        # Uncertain prior writes may perform lookup-only reconciliation; never re-POST.
+        if intent.state in {"publishing", "ambiguous"}:
+            try:
+                match_status, found_id = await self._lookup_remote(
+                    kind=kind,
+                    operation_id=intent.operation_id,
+                    owner=owner,
+                    repo=repo,
+                    pr_number=snapshot.scope.pr_number,
+                    installation_token=installation_token,
+                    commit_id=intent.intended_commit_sha,
+                    in_reply_to=in_reply_to,
+                )
+            except Exception:
+                match_status, found_id = "none", None
+            if match_status == "matched":
+                await self.store.update_state(intent.operation_id, "published", remote_id=found_id)
+                return PublicationReceipt(
+                    operation_id=intent.operation_id,
+                    run_id=run_id,
+                    kind=kind,
+                    target_key=target_key,
+                    state="published",
+                    remote_id=found_id,
+                    intended_commit_sha=intent.intended_commit_sha,
+                    reconciled=True,
+                    reason="reconciled uncertain remote write",
+                )
+            await self.store.update_state(
+                intent.operation_id,
+                "ambiguous",
+                error_code="ambiguous_remote_match" if match_status == "ambiguous" else "uncertain_write_pending_reconciliation",
+            )
+            return PublicationReceipt(
+                operation_id=intent.operation_id,
+                run_id=run_id,
+                kind=kind,
+                target_key=target_key,
+                state="ambiguous",
+                intended_commit_sha=intent.intended_commit_sha,
+                reason="uncertain prior write; lookup-only reconciliation found no unique match",
             )
 
         if emergency_off_check is not None and emergency_off_check():

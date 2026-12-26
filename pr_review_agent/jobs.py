@@ -37,12 +37,27 @@ class AcceptedEvent(BaseModel):
 
     @property
     def request_key(self) -> str:
-        if self.trigger_type == "rerun" or self.trigger_type == "answer":
-            suffix = self.request_id or self.delivery_id
-            raw = f"{self.trigger_type}:{self.head_sha}:{suffix}"
+        if self.trigger_type in {"rerun", "answer"}:
+            if self.request_id:
+                raw = f"{self.trigger_type}:{self.request_id}"
+            else:
+                raw = f"{self.trigger_type}:{self.head_sha}:{self.delivery_id}"
         else:
             raw = f"auto:{self.action}:{self.base_sha}:{self.head_sha}"
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+def derive_run_id(event: AcceptedEvent) -> str:
+    if event.trigger_type in {"rerun", "answer"} and event.request_id:
+        parts = [
+            event.installation_id,
+            event.repository_id,
+            event.pr_number,
+            event.trigger_type,
+            event.request_id,
+        ]
+        return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode("utf-8")).hexdigest()[:32]
+    return uuid.uuid4().hex
 
 
 class Receipt(BaseModel):
@@ -253,7 +268,7 @@ class InMemoryJobStore:
                         existing.state = "superseded"
                         existing.updated_at = now
 
-            run_id = uuid.uuid4().hex
+            run_id = derive_run_id(event)
             record = JobRecord(
                 run_id=run_id,
                 installation_id=event.installation_id,
@@ -581,7 +596,7 @@ class PostgresJobStore:
                             (event.installation_id, event.repository_id, event.pr_number),
                         )
 
-                    run_id = uuid.uuid4().hex
+                    run_id = derive_run_id(event)
                     await conn.execute(
                         """
                         INSERT INTO review_runs (

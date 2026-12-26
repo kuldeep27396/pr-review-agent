@@ -375,6 +375,126 @@ class PR32ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
         await g.ainvoke(initial_state_from_payload(PullRequestWebhookPayload.model_validate(_pr_payload()), "run-uv", run_id="run-uv"))
         self.assertEqual(llm.chat.await_count, 2)
 
+    async def test_f2_inline_question_redelivery_uses_one_marker_and_edit_gets_new_marker(self):
+        ctx = AppContext(_settings())
+        try:
+            _configure_fake_gh(ctx.github_client, ctx.settings)
+            remote_replies: list[GitHubReviewComment] = []
+            lookup_calls = 0
+
+            async def fake_list_comments(owner, repo, pr_number, token):
+                nonlocal lookup_calls
+                lookup_calls += 1
+                if lookup_calls == 1:
+                    return []
+                if lookup_calls == 2:
+                    raise TimeoutError("lookup timed out right after lost POST ack")
+                return list(remote_replies)
+
+            async def fake_reply(owner, repo, pr_number, in_reply_to, body, token):
+                remote_replies.append(
+                    GitHubReviewComment(
+                        id=8000 + len(remote_replies),
+                        body=body,
+                        in_reply_to_id=in_reply_to,
+                        user=GitHubAccount(login="pr-agent[bot]", type="Bot"),
+                    )
+                )
+                if len(remote_replies) == 1:
+                    raise TimeoutError("lost ack after GitHub saved reply")
+                return remote_replies[-1].id
+
+            ctx.github_client.list_review_comments = AsyncMock(side_effect=fake_list_comments)
+            ctx.github_client.reply_to_review_comment = AsyncMock(side_effect=fake_reply)
+            ctx.llm_client.chat = AsyncMock(return_value="One answer")
+
+            q_payload = {
+                "action": "created",
+                "comment": {
+                    "id": 42,
+                    "body": "@agent why?",
+                    "updated_at": "2026-12-26T12:00:00Z",
+                    "path": "a.py",
+                    "user": {"login": "u", "type": "User"},
+                },
+                "pull_request": {"number": 7, "head": {"sha": "head-1", "ref": "f"}, "base": {"sha": "base-1", "ref": "main"}},
+                "repository": {"name": "repo", "owner": {"login": "owner"}},
+                "installation": {"id": 1},
+            }
+            handler = WebhookHandler(ctx)
+            responses = [
+                await handler.handle_webhook(_req("pull_request_review_comment", q_payload, "d-q-1")),
+                await handler.handle_webhook(_req("pull_request_review_comment", q_payload, "d-q-1")),
+                await handler.handle_webhook(_req("pull_request_review_comment", q_payload, "d-q-1")),
+            ]
+            self.assertEqual([r.status_code for r in responses], [500, 200, 200])
+            self.assertEqual(json.loads(responses[-1].body)["status"], "duplicate")
+            self.assertEqual(len(remote_replies), 1)
+            ctx.github_client.reply_to_review_comment.assert_awaited_once()
+
+            # Genuine edit gets a distinct marker and posts a second reply.
+            q_edit = json.loads(json.dumps(q_payload))
+            q_edit["action"] = "edited"
+            q_edit["comment"]["body"] = "@agent why now?"
+            q_edit["comment"]["updated_at"] = "2026-12-26T12:01:00Z"
+            r_edit = await handler.handle_webhook(_req("pull_request_review_comment", q_edit, "d-q-edit"))
+            self.assertEqual(r_edit.status_code, 200)
+            self.assertEqual(len(remote_replies), 2)
+            self.assertNotEqual(remote_replies[0].body.splitlines()[0], remote_replies[1].body.splitlines()[0])
+        finally:
+            await ctx.close()
+
+    async def test_f2_ambiguous_intent_with_empty_or_failed_lookup_never_reposts(self):
+        pub_store = InMemoryPublicationStore()
+        op_id = make_operation_id("run-amb", "reply", "comment:42")
+        gh = AsyncMock()
+        gh.get_pull_request.return_value = PullRequestContext(
+            number=7, title="PR", html_url="https://x", base_sha="base-1", head_sha="head-1", head_ref="f", state="open"
+        )
+        gh.list_review_comments.side_effect = [
+            [],
+            TimeoutError("lookup down after write"),
+            [],
+            TimeoutError("still down"),
+        ]
+        gh.reply_to_review_comment.side_effect = TimeoutError("lost ack")
+        publisher = Publisher(gh, pub_store, logging.getLogger("pub"))
+        snap = Snapshot(scope=Scope(installation_id=1, repository_id="owner/repo", pr_number=7), base_sha="base-1", merge_base_sha="base-1", head_sha="head-1")
+        kwargs = dict(
+            decision=Decision(coverage="complete", recommendation="no_findings", github_event="COMMENT"),
+            review=ReviewOutput(event="COMMENT", body="", comments=[], analyses=[]),
+            owner="owner",
+            repo="repo",
+            snapshot=snap,
+            installation_token="tok",
+            publication_mode="advisory",
+            kind="reply",
+            target_key="comment:42",
+            reply_body="answer",
+            in_reply_to=42,
+        )
+        r1 = await publisher.publish("run-amb", **kwargs)
+        r2 = await publisher.publish("run-amb", **kwargs)
+        r3 = await publisher.publish("run-amb", **kwargs)
+        self.assertEqual([r1.state, r2.state, r3.state], ["ambiguous", "ambiguous", "ambiguous"])
+        self.assertEqual(gh.reply_to_review_comment.await_count, 1)
+        self.assertEqual(r1.operation_id, op_id)
+
+    async def test_f2_comment_revision_run_id_isolated_across_installations(self):
+        store = InMemoryJobStore()
+        r1 = await store.accept(
+            AcceptedEvent(installation_id=1, delivery_id="d1", event_type="pull_request_review_comment", action="created", repository_id="owner/repo", pr_number=7, trigger_type="answer", head_sha="h1", request_id="42:created:t1:abc")
+        )
+        r2 = await store.accept(
+            AcceptedEvent(installation_id=2, delivery_id="d1", event_type="pull_request_review_comment", action="created", repository_id="owner/repo", pr_number=7, trigger_type="answer", head_sha="h1", request_id="42:created:t1:abc")
+        )
+        r1_new_head = await store.accept(
+            AcceptedEvent(installation_id=1, delivery_id="d2", event_type="pull_request_review_comment", action="created", repository_id="owner/repo", pr_number=7, trigger_type="answer", head_sha="h2", request_id="42:created:t1:abc")
+        )
+        self.assertNotEqual(r1.run_id, r2.run_id)
+        self.assertEqual(r1.run_id, r1_new_head.run_id)
+        self.assertEqual(r1_new_head.status, "duplicate")
+
     async def test_02_queued_staff_review_command_runs_review_and_reply(self):
         store = InMemoryJobStore()
         ctx = AppContext(_settings(), job_store=store)
